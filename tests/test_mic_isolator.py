@@ -37,8 +37,10 @@ class FakePulse:
                 types.SimpleNamespace(index=MONITOR, monitor_of_sink_name='speakers')]
 
     def client_list(self):
-        return [types.SimpleNamespace(index=s.client, proplist={'application.process.id': str(s.pid)})
-                for s in self.streams if s.pid is not None]
+        return [types.SimpleNamespace(
+                    index=s.client,
+                    proplist={} if s.pid is None else {'application.process.id': str(s.pid)})
+                for s in self.streams]
 
     def source_output_list(self):
         return list(self.streams)
@@ -82,6 +84,18 @@ class MicIsolatorTests(unittest.TestCase):
         self.pulse.streams = [stream(5, 'Discord')]
         self.isolator._sync(self.pulse)
         self.assertEqual(self.pulse.muted(), {'Discord'})
+
+    def test_own_stream_is_not_judged_before_its_client_is_known(self):
+        own = stream(6, 'python', pid=os.getpid())
+        self.pulse.streams = [own]
+        with mock.patch.object(self.pulse, 'client_list', return_value=[]):
+            self.assertFalse(self.isolator.isolate())
+        self.assertEqual(self.pulse.muted(), set())
+        own.source = mic_isolator._UNSET
+        self.assertFalse(self.isolator._sync(self.pulse))
+        own.source = MIC
+        self.assertTrue(self.isolator._sync(self.pulse))
+        self.assertEqual(self.pulse.muted(), set())
 
     def test_call_left_mid_recording_is_unmuted_when_it_returns(self):
         self.pulse.streams = [stream(1, 'Discord')]

@@ -20,6 +20,14 @@ except ImportError:
 from audio_ducker import _pid_ancestry
 from paths import MIC_ISOLATION_FILE
 
+# PulseAudio's "not assigned" index
+_UNSET = 0xFFFFFFFF
+
+# How soon to look again at a stream that was not identifiable yet; backs off,
+# because a stream without any source can stay that way
+_RETRY_SECONDS = 0.02
+_RETRY_MAX_SECONDS = 1.0
+
 
 class MicIsolator:
     """Mutes other apps' capture streams between isolate() and release()."""
@@ -74,30 +82,42 @@ class MicIsolator:
             return False
 
     def _sync(self, pulse) -> bool:
-        """Bring every foreign capture stream in line with the current state."""
+        """Bring every capture stream in line with the current state.
+
+        False means it has to run again: a stream was not identifiable yet, or
+        changing it failed.
+        """
         with self._lock:
             if not self._active and not self._owed:
                 return True
+            # Streams first: a listed stream's client then normally exists
+            streams = pulse.source_output_list()
+            clients = {client.index: client for client in pulse.client_list()}
             monitors = {source.index for source in pulse.source_list()
                         if source.monitor_of_sink_name}
-            clients = {client.index: client for client in pulse.client_list()}
             ok = True
             settled = set()
-            for stream in pulse.source_output_list():
+            for stream in streams:
+                # A stream shows up a few ms before its source and client do.
+                # Judging it then would mute our own recording.
+                if stream.source == _UNSET or (stream.client != _UNSET and stream.client not in clients):
+                    ok = False
+                    continue
                 # Desktop-audio capture (screen recorders) never hears the mic
-                if stream.source in monitors or self._is_own(stream, clients):
+                if stream.source in monitors:
                     continue
                 app = self._app_name(stream)
-                if bool(stream.mute) == self._active or (not self._active and app not in self._owed):
+                mute = self._active and not self._is_own(stream, clients)
+                if bool(stream.mute) == mute or (not mute and app not in self._owed):
                     continue
                 try:
-                    if self._active:
+                    if mute and app not in self._owed:
                         # Record first: a crash after muting must stay repairable
                         self._owed.add(app)
                         self._save()
-                    pulse.source_output_mute(stream.index, self._active)
+                    pulse.source_output_mute(stream.index, mute)
                     settled.add(app)
-                    print(f"[MIC_ISOLATION] {'Muted' if self._active else 'Unmuted'} {app}", flush=True)
+                    print(f"[MIC_ISOLATION] {'Muted' if mute else 'Unmuted'} {app}", flush=True)
                 except Exception as e:  # e.g. the stream closed in between
                     ok = False
                     print(f"[MIC_ISOLATION] Could not change {app}: {e}", flush=True)
@@ -150,11 +170,16 @@ class MicIsolator:
                     pulse.event_mask_set('source_output')
                     pulse.event_callback_set(on_event)
                     changed = True  # Catch up on whatever happened while disconnected
+                    retry = None
                     while True:
                         if not changed:
-                            pulse.event_listen()
+                            pulse.event_listen(retry)
+                        if changed or retry is None:
+                            delay = _RETRY_SECONDS
+                        else:
+                            delay = min(retry * 2, _RETRY_MAX_SECONDS)
                         changed = False
-                        self._sync(pulse)
+                        retry = None if self._sync(pulse) else delay
             except Exception as e:
                 print(f"[MIC_ISOLATION] Watcher lost the sound server, retrying: {e}", flush=True)
                 threading.Event().wait(2)
