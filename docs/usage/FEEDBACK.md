@@ -171,6 +171,20 @@ Custom sounds:
 - **Supported formats**: `.ogg`, `.wav`, `.mp3`
 - **Fallback**: Uses defaults if custom files don't exist
 
+## Microphone isolation
+
+Dictate during a call without the call hearing you:
+
+```jsonc
+{
+  "mic_isolation": true
+}
+```
+
+While you record, every other app's microphone stream is muted: Discord, browser calls, OBS. They are unmuted when you stop. Apps that open the microphone mid-recording are muted too. Streams you muted yourself stay muted, and desktop-audio capture is left alone.
+
+The app does not know it is muted, so its own mute button does not change. Long-form mode is not covered.
+
 ## Audio ducking
 
 Quiet other audio on record:

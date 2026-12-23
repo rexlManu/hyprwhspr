@@ -728,6 +728,11 @@
       "default": true,
       "description": "Enable mute detection to cancel recording when mic is muted"
     },
+    "mic_isolation": {
+      "type": "boolean",
+      "default": false,
+      "description": "Mute the microphone for other applications (Discord, browser calls) during recording, so only hyprwhspr hears you"
+    },
     "audio_ducking": {
       "type": "boolean",
       "default": false,

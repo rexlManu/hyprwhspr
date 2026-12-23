@@ -221,6 +221,7 @@ def build_default_config():
         # 4000 ms, even for 0. Retained errors ignore this; desktop timing may vary.
         'notification_timeout_ms': 5000,
         'mute_detection': True,              # Enable mute detection to cancel recording when mic is muted
+        'mic_isolation': False,              # Mute the mic for other apps (calls) during recording
         # Audio ducking settings
         'audio_ducking': False,              # Quiet other audio during recording
         'audio_ducking_mode': 'duck',        # 'duck' (lower volume) or 'pause' (pause MPRIS players, duck the rest)

@@ -62,6 +62,17 @@ class EarlyPlaybackTests(unittest.TestCase):
                     self.assertEqual(app.playback_suppressor.restore.called, not stable)
                     self.assertEqual(app.is_recording, stable)
 
+    def test_mic_is_isolated_before_capture_and_released_on_failure(self):
+        app = self.app()
+        app.config = ConfigStub({'transcription_backend': 'onnx-asr', 'mic_isolation': True})
+        order = []
+        app.playback_suppressor.isolate_mic.side_effect = lambda: order.append('isolate')
+        app.audio_capture.start_recording.side_effect = lambda **kw: order.append('capture')
+        app.playback_suppressor.restore.side_effect = lambda: order.append('restore')
+        with mock.patch('time.sleep'):
+            app._start_recording()
+        self.assertEqual(order, ['isolate', 'capture', 'restore'])
+
     def test_new_recording_rearms_the_wedge_notice(self):
         # An earlier stall whose teardown recovered must not mute a later wedge (#282)
         app = self.app()

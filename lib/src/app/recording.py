@@ -59,6 +59,18 @@ class RecordingMixin:
         with self._recording_lock:
             self._longform_active = False
 
+    def _isolate_recording_mic(self, session):
+        """Mute the mic for other apps; _restore_recording_playback undoes it."""
+        if not self.config.get_setting('mic_isolation', False):
+            return
+        with self._playback_lock:
+            with self._recording_lock:
+                active = (self.is_recording and self._recording_session is session
+                          and not self._playback_shutdown)
+            if active:
+                self._playback_session = session
+                self.playback_suppressor.isolate_mic()
+
     def _suppress_recording_playback(self, session):
         """Serialize external audio operations without holding recording state."""
         with self._playback_lock:
@@ -237,6 +249,9 @@ class RecordingMixin:
             return
 
         try:
+            # Before capture opens, so not even the first word reaches a call
+            self._isolate_recording_mic(session)
+
             self._clear_mic_osd_preview_text()
 
             # Clear zero-volume signal file when starting a new recording

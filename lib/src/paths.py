@@ -42,6 +42,9 @@ MIC_OSD_LEVEL_FEED_FILE = RUNTIME_DIR / 'mic_osd_level_feed'
 CREDENTIALS_DIR = DATA_DIR
 CREDENTIALS_FILE = CREDENTIALS_DIR / 'credentials'
 
+# Apps whose capture stream is muted by mic isolation; outlives a crash or reboot
+MIC_ISOLATION_FILE = DATA_DIR / 'mic_isolation.json'
+
 # Temporary files and models
 TEMP_DIR = DATA_DIR / 'temp'
 

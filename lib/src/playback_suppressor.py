@@ -1,6 +1,7 @@
 """
 Playback suppression for hyprwhspr
-Quiets other audio while recording, either by ducking volume or by pausing players.
+Quiets other audio while recording, either by ducking volume or by pausing players,
+and optionally keeps other apps from hearing the microphone (see mic_isolator).
 
 Two modes:
   duck  - reduce every application stream's volume (the original behaviour)
@@ -15,6 +16,7 @@ import time
 
 from audio_ducker import AudioDucker
 from media_pauser import MediaPauser
+from mic_isolator import MicIsolator
 
 
 MODE_DUCK = 'duck'
@@ -32,6 +34,15 @@ class PlaybackSuppressor:
     def __init__(self, reduction_percent: float = 50.0):
         self._ducker = AudioDucker(reduction_percent=reduction_percent)
         self._pauser = MediaPauser()
+        self._mic_isolator = MicIsolator()
+
+    def start_mic_isolation(self):
+        """Watch capture streams and unmute any a crashed run left muted."""
+        self._mic_isolator.start()
+
+    def isolate_mic(self) -> bool:
+        """Mute other apps' microphone streams until restore()."""
+        return self._mic_isolator.isolate()
 
     def suppress(self, mode: str = MODE_DUCK, reduction_percent=None) -> bool:
         """
@@ -71,6 +82,11 @@ class PlaybackSuppressor:
             True if everything restored cleanly
         """
         ok = True
+        try:
+            ok = self._mic_isolator.release() and ok
+        except Exception as e:
+            print(f"[PLAYBACK] Failed to release the microphone: {e}", flush=True)
+            ok = False
         try:
             # An unverified write can still need restoration.
             ok = self._ducker.restore() and ok

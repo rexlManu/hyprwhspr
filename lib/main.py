@@ -119,6 +119,8 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         # Initialize playback suppression (duck volume or pause players while recording)
         ducking_percent = self.config.get_setting('audio_ducking_percent', 50)
         self.playback_suppressor = PlaybackSuppressor(reduction_percent=ducking_percent)
+        if self.config.get_setting('mic_isolation', False):
+            self.playback_suppressor.start_mic_isolation()
 
         # Initialize whisper manager with shared config
         self.whisper_manager = WhisperManager(config_manager=self.config)
