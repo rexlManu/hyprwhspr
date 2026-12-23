@@ -58,6 +58,39 @@ def _unredirected_path_globals(module, redirected):
 
 
 class SetupCommandScopeTests(unittest.TestCase):
+    def test_sway_focus_diagnostic_names_the_cause(self):
+        for reason, cause in (('no-view', 'Focus a window'), ('ipc', 'Check SWAYSOCK'),
+                              ('seats', 'exactly one seat')):
+            with self.subTest(reason=reason), \
+                    mock.patch.dict(config.os.environ, {'XDG_CURRENT_DESKTOP': 'sway'}, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                config._explain_undetected_window(reason)
+            self.assertIn('Nothing will paste', output.getvalue())
+            self.assertIn(cause, output.getvalue())
+            self.assertNotIn('falls back to Ctrl+V', output.getvalue())
+
+
+    def test_service_setup_imports_sway_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.dict(systemd.os.environ, {}, clear=True),
+                mock.patch.object(systemd, 'HYPRWHSPR_ROOT', str(ROOT)),
+                mock.patch.object(systemd, 'USER_SYSTEMD_DIR', Path(directory)),
+                mock.patch.object(systemd, '_validate_hyprwhspr_root', return_value=True),
+                mock.patch.object(systemd, 'is_nix_install', return_value=False),
+                mock.patch.object(systemd, '_migrate_remove_managed_ydotool_unit'),
+                mock.patch.object(systemd, 'run_command', return_value=mock.Mock(returncode=0)) as run,
+                mock.patch.object(systemd.subprocess, 'run', return_value=mock.Mock(returncode=1)),
+            ):
+                self.assertTrue(systemd.setup_systemd('install'))
+            imports = [call.args[0] for call in run.call_args_list
+                       if call.args[0][:3] == ['systemctl', '--user', 'import-environment']]
+            self.assertEqual(len(imports), 1)
+            self.assertTrue({'SWAYSOCK', 'NIRI_SOCKET', 'HYPRLAND_INSTANCE_SIGNATURE',
+                             'WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'XDG_SESSION_TYPE',
+                             'XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'DESKTOP_SESSION'}
+                            .issubset(imports[0][3:]))
+
     def test_run_command_is_not_function_local(self):
         # Regression: a conditional local re-import of run_command made it a
         # function-local throughout setup_command, so non-cloud GNOME setups hit
@@ -408,6 +441,67 @@ class RemoteConfigSwitchTests(unittest.TestCase):
         config = self._switch({}, 'custom', 'model', None, {'websocket_url': url}, backend_type='realtime-ws')
         self.assertEqual(config['websocket_url'], url)
 
+    def test_realtime_switch_turns_live_typing_off(self):
+        config = self._switch({'realtime_live_typing': True}, 'openai', 'gpt-transcribe', 'sk',
+                              backend_type='realtime-ws')
+        self.assertFalse(config['realtime_live_typing'])
+
+    def test_realtime_switch_clears_self_hosted_options(self):
+        stale = {'websocket_protocol': 'phonon', 'websocket_session_format': 'flat',
+                 'websocket_sample_rate': 16000, 'websocket_live_text': 'append_only'}
+        config = self._switch(stale, 'openai', 'gpt-transcribe', 'sk', backend_type='realtime-ws')
+        for key in stale:
+            self.assertIsNone(config[key], key)
+
+    def test_per_recording_provider_warns_about_long_recording_modes(self):
+        cases = (
+            ('deepgram', None, 'long_form', "Deepgram can't run long_form"),
+            ('custom', {'websocket_protocol': 'phonon'}, 'continuous', "phonon can't run continuous"),
+            ('deepgram', None, 'toggle', None),
+            ('openai', None, 'continuous', None),
+        )
+        for provider_id, custom_config, mode, expected in cases:
+            with self.subTest(provider=provider_id, mode=mode), \
+                    mock.patch.object(setup, "log_warning") as warn:
+                setup._warn_recording_mode_conflict(provider_id, custom_config, mode)
+                if expected:
+                    self.assertIn(expected, warn.call_args.args[0])
+                else:
+                    warn.assert_not_called()
+
+    def test_realtime_nemo_preset_fills_the_server_shape(self):
+        class Answers:
+            @staticmethod
+            def ask(_prompt, choices=None, default=None, **_kwargs):
+                answer = next(answers)
+                return answer or default
+
+        class Confirms:
+            @staticmethod
+            def ask(prompt, default=None, **_kwargs):
+                return default
+
+        catalog = [(p, m) for p, prov in setup.PROVIDERS.items() if prov.get('websocket_endpoint')
+                   for m in setup.get_models_for_backend(p, 'realtime-ws')]
+        # NeMo (first entry after the cloud catalog), default URL, default model
+        answers = iter([str(len(catalog) + 1), '', ''])
+        with (
+            mock.patch.object(setup, "Prompt", Answers),
+            mock.patch.object(setup, "Confirm", Confirms),
+            mock.patch.object(setup, "save_credential"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            provider_id, model_id, api_key, custom_config = setup._prompt_realtime_provider_model_selection()
+        config = setup._generate_remote_config(provider_id, model_id, api_key, custom_config,
+                                               backend_type='realtime-ws')
+        self.assertEqual((provider_id, model_id, api_key), ('custom', 'nemotron-speech-streaming-en-0.6b', None))
+        self.assertEqual(config['websocket_url'], 'ws://127.0.0.1:8080/v1/realtime')
+        self.assertEqual(config['websocket_session_format'], 'flat')
+        self.assertEqual(config['websocket_sample_rate'], 16000)
+        self.assertEqual(config['websocket_live_text'], 'append_only')
+        self.assertIsNone(config['websocket_protocol'])
+        self.assertTrue(config['realtime_live_typing'])
+
     def test_rest_custom_without_key_drops_the_previous_provider(self):
         stale = {'rest_api_provider': 'openai'}
         config = self._switch(stale, 'custom', None, None, {'endpoint': 'http://localhost:9000/asr'})
@@ -448,6 +542,12 @@ class RemoteConfigSwitchTests(unittest.TestCase):
         config = setup._generate_remote_config(provider_id, model_id, api_key, custom_config)
         self.assertEqual(config['rest_api_provider'], 'custom')
 
+    def test_rest_elevenlabs_scribe_v2_config(self):
+        config = self._switch({}, 'elevenlabs', 'scribe_v2', 'el-key')
+        self.assertEqual(config['rest_endpoint_url'], 'https://api.elevenlabs.io/v1/speech-to-text')
+        self.assertEqual(config['rest_api_provider'], 'elevenlabs')
+        self.assertEqual(config['rest_body'], {'model_id': 'scribe_v2'})
+
     def test_rest_known_provider_drops_custom_headers(self):
         stale = {'rest_headers': {'Authorization': 'Bearer custom-secret'}}
         config = self._switch(stale, 'openai', 'whisper-1', 'sk')
@@ -457,6 +557,34 @@ class RemoteConfigSwitchTests(unittest.TestCase):
         stale = {'rest_body': {'model': 'whisper-1'}}
         config = self._switch(stale, 'custom', None, 'key', {'endpoint': 'http://localhost:9000/asr'})
         self.assertEqual(config['rest_body'], {})
+
+    def test_rest_custom_switch_clears_stale_fallback_endpoints(self):
+        # A fallback left from a previous provider would receive the new
+        # provider's credential; setup_config merges, so it must be reset.
+        stale = {'rest_fallback_endpoint_urls': ['https://old.example/v1/audio/transcriptions']}
+        config = self._switch(stale, 'custom', None, 'key', {'endpoint': 'http://localhost:9000/asr'})
+        self.assertEqual(config['rest_fallback_endpoint_urls'], [])
+
+    def test_rest_rerun_on_same_endpoint_keeps_fallbacks(self):
+        fallbacks = ['https://mirror.example/v1/audio/transcriptions']
+        stale = {'rest_endpoint_url': 'http://localhost:9000/asr', 'rest_api_provider': 'custom',
+                 'rest_fallback_endpoint_urls': fallbacks}
+        config = self._switch(stale, 'custom', None, 'key', {'endpoint': 'http://localhost:9000/asr'},
+                              existing_cfg=stale)
+        self.assertEqual(config['rest_fallback_endpoint_urls'], fallbacks)
+
+    def test_rest_endpoint_change_clears_fallbacks_with_warning(self):
+        stale = {'rest_endpoint_url': 'http://localhost:9000/asr', 'rest_api_provider': 'custom',
+                 'rest_fallback_endpoint_urls': ['https://mirror.example/v1/audio/transcriptions']}
+        with mock.patch.object(setup, 'log_warning') as warn:
+            config = self._switch(stale, 'openai', 'whisper-1', 'sk', existing_cfg=stale)
+        self.assertEqual(config['rest_fallback_endpoint_urls'], [])
+        warn.assert_called_once()
+
+    def test_rest_known_provider_switch_clears_stale_fallback_endpoints(self):
+        stale = {'rest_fallback_endpoint_urls': ['https://old.example/v1/audio/transcriptions']}
+        config = self._switch(stale, 'openai', 'whisper-1', 'sk')
+        self.assertEqual(config['rest_fallback_endpoint_urls'], [])
 
 
 class ConfigDefaultTests(unittest.TestCase):
@@ -612,6 +740,77 @@ class HyprlandBindingSetupTests(unittest.TestCase):
             self.assertIn("/opt/hyprwhspr/config/hyprland/hyprwhspr-tray.sh record", content)
             self.assertIn(["hyprctl", "reload"], calls)
 
+    def test_lua_config_gets_snippet_instead_of_unloaded_conf_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hypr_dir = root / ".config" / "hypr"
+            hypr_dir.mkdir(parents=True)
+            lua_config = hypr_dir / "hyprland.lua"
+            lua_config.write_text('hl.bind("SUPER + Q", hl.dsp.exec_cmd("kitty"))\n', encoding="utf-8")
+            hyprland_conf = hypr_dir / "hyprland.conf"
+            hyprland_conf.write_text("", encoding="utf-8")
+            output = io.StringIO()
+
+            with mock.patch.object(install, "USER_HOME", root), \
+                    mock.patch.object(install, "HYPRWHSPR_ROOT", "/opt/hyprwhspr"), \
+                    mock.patch.object(install.shutil, "which", return_value="/usr/bin/hyprctl"), \
+                    mock.patch.dict(install.os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "abc"}, clear=True), \
+                    mock.patch.object(install, "run_command") as run_command, \
+                    contextlib.redirect_stdout(output):
+                self.assertFalse(install._setup_hyprland_bindings())
+
+            run_command.assert_not_called()
+            self.assertFalse((hypr_dir / "bindings.conf").exists())
+            self.assertEqual(hyprland_conf.read_text(encoding="utf-8"), "")
+            self.assertIn(
+                'hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("/opt/hyprwhspr/config/hyprland/hyprwhspr-tray.sh record")',
+                output.getvalue())
+
+    def test_existing_lua_binding_still_gets_manual_instructions(self):
+        # Text matches cannot prove Lua code runs, so never report success.
+        binding = 'hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("/opt/hyprwhspr/config/hyprland/hyprwhspr-tray.sh record")'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hypr_dir = root / "xdg" / "hypr"
+            hypr_dir.mkdir(parents=True)
+            main = hypr_dir / "hyprland.lua"
+            main.write_text(binding + ")\n", encoding="utf-8")
+            output = io.StringIO()
+
+            with mock.patch.object(install, "USER_HOME", root), \
+                    mock.patch.object(install, "HYPRWHSPR_ROOT", "/opt/hyprwhspr"), \
+                    mock.patch.dict(install.os.environ, {"XDG_CONFIG_HOME": str(root / "xdg")}, clear=True), \
+                    mock.patch.object(install, "run_command") as run_command, \
+                    contextlib.redirect_stdout(output):
+                self.assertTrue(install._hyprland_uses_lua())
+                self.assertFalse(install._setup_hyprland_bindings())
+
+            run_command.assert_not_called()
+            self.assertFalse((hypr_dir / "bindings.conf").exists())
+            self.assertFalse((root / ".config").exists())
+            self.assertEqual(main.read_text(encoding="utf-8"), binding + ")\n")
+            self.assertIn("The shortcut stays off", output.getvalue())
+            self.assertIn(binding, output.getvalue())
+
+
+class SetupTrayPromptTests(unittest.TestCase):
+    def test_not_asked_when_a_bar_integration_was_chosen(self):
+        with mock.patch.object(setup, "Confirm") as confirm:
+            self.assertIsNone(setup._prompt_tray_icon({}, bar_chosen=True))
+        confirm.ask.assert_not_called()
+
+    def test_offered_without_a_bar_integration(self):
+        with mock.patch.object(setup, "Confirm") as confirm, \
+             contextlib.redirect_stdout(io.StringIO()):
+            confirm.ask.return_value = True
+            self.assertTrue(setup._prompt_tray_icon({}, bar_chosen=False))
+        self.assertTrue(confirm.ask.call_args.kwargs["default"])
+
+    def test_offer_defaults_to_the_stored_choice(self):
+        with mock.patch.object(setup, "Confirm") as confirm, \
+             contextlib.redirect_stdout(io.StringIO()):
+            setup._prompt_tray_icon({"tray_icon_enabled": False}, bar_chosen=False)
+        self.assertFalse(confirm.ask.call_args.kwargs["default"])
 
 if __name__ == "__main__":
     unittest.main()

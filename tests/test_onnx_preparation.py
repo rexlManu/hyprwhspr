@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 from tests.test_setup_command_scope import setup, install
-from cli import onnx, models
+from cli import onnx, models, setup_finish
 import onnx_model
 import orukeet
 from onnx_model import resolve_model, load_model, DEFAULT_MODEL, NEEDS_DOWNLOAD
@@ -199,7 +199,7 @@ class InteractiveSetupTests(unittest.TestCase):
             stack.enter_context(patch.object(onnx, 'log_warning'))
             prepare = stack.enter_context(patch.object(onnx, 'prepare_model', return_value=prepared))
             save = stack.enter_context(patch.object(setup, 'save_selection', side_effect=RuntimeError('stop')))
-            service = stack.enter_context(patch.object(setup, 'setup_systemd'))
+            service = stack.enter_context(patch.object(setup_finish, 'setup_systemd'))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             try:
                 outcome = setup.setup_command(python_path='/tmp/mock-python')
@@ -268,14 +268,13 @@ class AutoSetupTests(unittest.TestCase):
              patch.object(backend_installer, 'install_backend', return_value=True) as installer, \
              patch.object(backend_installer, 'detect_gpu_type', return_value=gpu), \
              patch.object(backend_installer, 'download_pywhispercpp_model', return_value=True), \
-             patch.object(install, '_verify_model_downloaded', return_value=True), \
-             patch.object(models, 'download_faster_whisper_model', return_value=True) as fw_download, \
+             patch.object(setup_finish, 'download_faster_whisper_model', return_value=True) as fw_download, \
              patch.object(config_manager, 'ConfigManager', return_value=config), \
              patch.object(install, '_verify_installation_step', return_value=True), \
              patch.object(onnx, 'prepare_model', side_effect=lambda s: events.append(s) or prepared), \
              patch.object(onnx, 'log_warning'), \
-             patch.object(install, 'validate_command'), \
-             patch.object(install, 'systemd_command') as service, \
+             patch.object(setup_finish, 'validate_command', return_value=True), \
+             patch.object(setup_finish, 'setup_systemd') as service, \
              contextlib.redirect_stdout(io.StringIO()):
             outcome = install.omarchy_command(args)
         service.assert_not_called()
@@ -305,21 +304,16 @@ class AutoSetupTests(unittest.TestCase):
             self.assertEqual(settings['transcription_backend'], 'onnx-asr')
             self.assertEqual(settings['onnx_asr_model'], kept)
 
-    def test_detected_hardware_matches_the_whisper_menu_entry(self):
-        # NVIDIA and CPU get faster-whisper; AMD/Intel keep whisper.cpp on Vulkan.
-        for gpu, backend, key, model in (
-                ('nvidia', 'faster-whisper', 'faster_whisper_model', 'large-v3-turbo'),
-                ('cpu', 'faster-whisper', 'faster_whisper_model', 'base'),
-                ('vulkan', 'pywhispercpp', 'model', 'base')):
+    def test_explicit_faster_whisper_sizes_model_for_hardware(self):
+        for gpu, model in (('nvidia', 'large-v3-turbo'), ('cpu', 'base')):
             with self.subTest(gpu=gpu):
-                outcome, _, settings, installer = self._run(None, True, backend=None, gpu=gpu)
+                outcome, _, settings, installer = self._run(
+                    None, True, backend='faster-whisper', gpu=gpu)
                 self.assertTrue(outcome)
-                installer.assert_called_once()
-                self.assertEqual(installer.call_args.args[0],
-                                 'vulkan' if gpu == 'vulkan' else 'faster-whisper')
-                self.assertEqual(settings['transcription_backend'], backend)
-                self.assertEqual(settings[key], model)
-                self.assertEqual(self.fw_download.called, backend == 'faster-whisper')
+                self.assertEqual(installer.call_args.args[0], 'faster-whisper')
+                self.assertEqual(settings['transcription_backend'], 'faster-whisper')
+                self.assertEqual(settings['faster_whisper_model'], model)
+                self.assertTrue(self.fw_download.called)
 
     def test_explicit_whisper_cpp_backends_still_install(self):
         for explicit in ('cpu', 'nvidia'):

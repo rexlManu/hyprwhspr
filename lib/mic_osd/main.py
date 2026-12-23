@@ -13,7 +13,11 @@ import os
 from pathlib import Path
 
 import gi
-gi.require_version('Gtk', '4.0')
+
+from .backend import GTK3, GTK4, select_backend
+
+_BACKEND = select_backend()
+gi.require_version('Gtk', '3.0' if _BACKEND == GTK3 else '4.0')
 from gi.repository import Gtk, GLib
 
 
@@ -23,7 +27,10 @@ def is_gnome():
 
 _MIC_OSD_IMPORT_ERROR = None
 try:
-    from .window import OSDWindow, load_css
+    if _BACKEND == GTK3:
+        from .window_x11 import OSDWindow, load_css
+    else:
+        from .window import OSDWindow, load_css
     from .audio import AudioMonitor, FeedLevelSource
     from .visualizations import VISUALIZATIONS
     from .theme import ThemeWatcher
@@ -89,7 +96,7 @@ class MicOSD:
 
     def run(self):
         """Start the OSD and run until killed."""
-        if is_gnome():
+        if _BACKEND == GTK4 and is_gnome():
             self._run_with_gtk_application()
         else:
             self._run_with_main_loop()
@@ -183,6 +190,8 @@ class MicOSD:
         elif self.daemon:
             # Start hidden, wait for SIGUSR1
             self.window.set_visible(False)
+            if self.theme_watcher:
+                self.theme_watcher.stop()
         else:
             # Show immediately
             self._show()
@@ -202,6 +211,8 @@ class MicOSD:
             return
 
         self.visible = True
+        if self.theme_watcher:
+            self.theme_watcher.resume()
         self.window.set_visible(True)
 
         # Prefer the main process's level feed (tracks the recorded device, no
@@ -253,6 +264,10 @@ class MicOSD:
         if not self.window:
             self.visible = False
             return
+
+        # Before the GTK calls below, so a failing one can't leave it polling
+        if self.theme_watcher:
+            self.theme_watcher.stop()
         
         try:
             self.visible = False
@@ -517,7 +532,13 @@ def main():
         daemon=args.daemon
     )
     _app.run()
-    
+
+    if 'sounddevice' in sys.modules:
+        # Skip sounddevice's exit-time Pa_Terminate: it aborts on a broken stream (#282)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
     return 0
 
 

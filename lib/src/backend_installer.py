@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import hashlib
 import shutil
+import glob
 import re
 import urllib.request
 import uuid
@@ -40,14 +41,16 @@ except ImportError:
 
 # Shared backend helpers
 try:
-    from .backend_utils import LOCAL_INSTALL_BACKENDS, vulkaninfo_has_hardware_gpu
+    from .backend_utils import (COHERE_DOWNLOAD_IGNORE, COHERE_MODELS, LOCAL_INSTALL_BACKENDS,
+                                resolve_cohere_model, vulkaninfo_has_hardware_gpu)
 except ImportError:
-    from backend_utils import LOCAL_INSTALL_BACKENDS, vulkaninfo_has_hardware_gpu
+    from backend_utils import (COHERE_DOWNLOAD_IGNORE, COHERE_MODELS, LOCAL_INSTALL_BACKENDS,
+                               resolve_cohere_model, vulkaninfo_has_hardware_gpu)
 
 try:
-    from .nvidia_probe import responding_gpu_listing
+    from .nvidia_probe import gpu_memory_bytes, responding_gpu_listing
 except ImportError:
-    from nvidia_probe import responding_gpu_listing
+    from nvidia_probe import gpu_memory_bytes, responding_gpu_listing
 
 try:
     from . import visualizer_runtime
@@ -98,6 +101,8 @@ PYWHISPERCPP_PINNED_COMMIT = "f7bf62118c0a33a43cf8aabb58eef16cea5d16c4"
 WHEEL_BASE_URL = "https://github.com/goodroot/hyprwhspr/releases/download/wheels-v2"
 WHEEL_CACHE_DIR = USER_BASE / 'wheel-cache'
 PYWHISPERCPP_VERSION = "1.5.1"
+# Wheel build tag; bump to publish a rebuilt wheel of the same version
+PYWHISPERCPP_WHEEL_BUILD = 1
 
 
 class DependencyPlanError(RuntimeError):
@@ -124,9 +129,9 @@ except ImportError:
     )
 
 try:
-    from .dependency_plan import DependencyPlan, PLAN_SPECS as _PLAN_SPECS, plan_key as _dependency_plan_key, resolve as _resolve_plan
+    from .dependency_plan import BACKEND_PYTHON_LIMITS, check_backend_python, DependencyPlan, PLAN_SPECS as _PLAN_SPECS, plan_key as _dependency_plan_key, resolve as _resolve_plan
 except ImportError:
-    from dependency_plan import DependencyPlan, PLAN_SPECS as _PLAN_SPECS, plan_key as _dependency_plan_key, resolve as _resolve_plan
+    from dependency_plan import BACKEND_PYTHON_LIMITS, check_backend_python, DependencyPlan, PLAN_SPECS as _PLAN_SPECS, plan_key as _dependency_plan_key, resolve as _resolve_plan
 
 def _plan_key(backend: str, provider: Optional[str], accelerated_variant: Optional[str]) -> str:
     return _dependency_plan_key(backend, provider, accelerated_variant, DependencyPlanError)
@@ -177,8 +182,8 @@ def _safe_decode(output) -> str:
     return output
 
 
-# Maximum Python version compatible with ML packages (onnxruntime, etc.)
-MAX_COMPATIBLE_PYTHON = (3, 14)
+# Application Python ceiling; dependency_plan defines lower backend limits.
+MAX_COMPATIBLE_PYTHON = (3, 15)
 SYSTEM_PYTHON_CANDIDATES = (
     '/usr/bin/python3',
     '/usr/bin/python',
@@ -235,19 +240,20 @@ def _python_compatibility_error(current_version: Optional[Tuple[int, int]]) -> N
     """
     version_str = f"{current_version[0]}.{current_version[1]}" if current_version else "unknown"
     max_str = f"{MAX_COMPATIBLE_PYTHON[0]}.{MAX_COMPATIBLE_PYTHON[1]}"
+    previous = f"{MAX_COMPATIBLE_PYTHON[0]}.{MAX_COMPATIBLE_PYTHON[1] - 1}"
 
     log_error(f"System Python {version_str} is not compatible with ML packages (onnxruntime, etc.)")
     print(f"\nhyprwhspr requires Python {max_str} or earlier. No compatible Python found.", flush=True)
-    print("\nInstall Python 3.14 or 3.13:", flush=True)
+    print(f"\nInstall Python {max_str} or {previous} (if available for your distro):", flush=True)
     print("", flush=True)
-    print("  Fedora:     sudo dnf install python3.14", flush=True)
-    print("  Arch:       yay -S python314  # or python313", flush=True)
-    print("  Ubuntu/Deb: sudo apt install python3.13", flush=True)
+    print(f"  Fedora:     sudo dnf install python{max_str}", flush=True)
+    print(f"  Arch:       yay -S python{max_str.replace('.', '')}  # or python{previous.replace('.', '')}", flush=True)
+    print(f"  Ubuntu/Deb: sudo apt install python{max_str}", flush=True)
     print("", flush=True)
     print("Then re-run: hyprwhspr setup", flush=True)
     print("", flush=True)
     print("Or specify Python explicitly:", flush=True)
-    print("  hyprwhspr setup --python /path/to/python3.14", flush=True)
+    print(f"  hyprwhspr setup --python /path/to/python{max_str}", flush=True)
     print("", flush=True)
     print("Alternative: Use cloud transcription (no local Python requirement):", flush=True)
     print("  hyprwhspr setup  # Select 'REST API'", flush=True)
@@ -396,7 +402,7 @@ def _detect_cuda_version() -> Optional[str]:
 def _get_wheel_variant(cuda_version: Optional[str]) -> Optional[str]:
     """CUDA wheel variant for the detected CUDA version, or None to source-build.
 
-    We self-host CUDA wheels only; CPU installs come from PyPI.
+    Vulkan wheels use VULKAN_WHEEL_VARIANT directly; CPU installs come from PyPI.
     """
     if not cuda_version:
         return None
@@ -410,23 +416,81 @@ def _get_wheel_variant(cuda_version: Optional[str]) -> Optional[str]:
     return None
 
 
+VULKAN_WHEEL_VARIANT = "vulkan"
+# glibc of the Debian trixie image the Vulkan wheels are built on
+VULKAN_WHEEL_MIN_GLIBC = (2, 41)
+# Runtime plus what ggml-vulkan's CMake needs for a source build:
+# find_package(Vulkan COMPONENTS glslc) and find_package(SPIRV-Headers CONFIG)
+VULKAN_PACMAN_PACKAGES = ['vulkan-headers', 'vulkan-icd-loader', 'shaderc', 'spirv-headers', 'vulkan-tools']
+VULKAN_BUILD_PACKAGE_HINTS = (
+    "Debian/Ubuntu: sudo apt install libvulkan-dev glslc spirv-headers",
+    "Fedora: sudo dnf install vulkan-headers vulkan-loader-devel glslc spirv-headers-devel",
+    "openSUSE: sudo zypper install vulkan-devel shaderc spirv-headers",
+    "Arch: sudo pacman -S vulkan-headers shaderc spirv-headers",
+)
+_VULKAN_HEADER_PATHS = ('/usr/include/vulkan/vulkan.h', '/usr/local/include/vulkan/vulkan.h')
+_SPIRV_HEADERS_CONFIG_GLOBS = tuple(
+    f"{prefix}/{libdir}/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake"
+    for prefix in ('/usr', '/usr/local')
+    for libdir in ('share', 'lib', 'lib64', 'lib/*'))
+
+
+def _missing_vulkan_build_tools() -> list:
+    """Names of the Vulkan source-build prerequisites that cannot be found."""
+    missing = []
+    if not any(Path(p).exists() for p in _VULKAN_HEADER_PATHS):
+        missing.append('Vulkan headers')
+    if not shutil.which('glslc'):
+        missing.append('glslc')
+    if not any(glob.glob(pattern) for pattern in _SPIRV_HEADERS_CONFIG_GLOBS):
+        missing.append('SPIRV-Headers')
+    return missing
+
+
+def _glibc_version() -> Optional[tuple]:
+    """(major, minor) of the running glibc, or None for another or unknown libc."""
+    libc, version = platform.libc_ver()
+    if libc != 'glibc':
+        return None
+    try:
+        major, minor = version.split('.')[:2]
+        return int(major), int(minor)
+    except ValueError:
+        return None
+
+
 def _get_wheel_filename(python_version: str, variant: str, for_download: bool = True) -> str:
     """Construct wheel filename for given Python version and variant
 
     Args:
         python_version: e.g., '3.11'
-        variant: 'cuda12' (CUDA wheels are the only variant we self-host)
+        variant: 'cuda12' or VULKAN_WHEEL_VARIANT (the self-hosted variants)
         for_download: If True, include variant suffix (for GitHub). If False, standard pip format.
     """
     # Python 3.11 -> cp311
     py_tag = f"cp{python_version.replace('.', '')}"
-    base = f"pywhispercpp-{PYWHISPERCPP_VERSION}-{py_tag}-{py_tag}-linux_x86_64"
+    base = f"pywhispercpp-{PYWHISPERCPP_VERSION}-{PYWHISPERCPP_WHEEL_BUILD}-{py_tag}-{py_tag}-linux_x86_64"
     if for_download:
-        # GitHub release filename: pywhispercpp-<version>-cp311-cp311-linux_x86_64+cuda12.whl
+        # GitHub release filename: pywhispercpp-<version>-<build>-cp311-cp311-linux_x86_64+cuda12.whl
         return f"{base}+{variant}.whl"
     else:
-        # Standard pip-compatible filename: pywhispercpp-<version>-cp311-cp311-linux_x86_64.whl
+        # Standard pip-compatible filename: pywhispercpp-<version>-<build>-cp311-cp311-linux_x86_64.whl
         return f"{base}.whl"
+
+
+def _published_wheel_sha256(download_filename: str) -> Optional[str]:
+    """SHA-256 the wheels-v2 SHA256SUMS.txt lists for a file, or None if unlisted or unreachable."""
+    try:
+        with urllib.request.urlopen(f"{WHEEL_BASE_URL}/SHA256SUMS.txt", timeout=30) as response:
+            sums = response.read().decode('utf-8', 'replace')
+    except Exception as e:
+        log_debug(f"Could not fetch wheel checksums: {e}")
+        return None
+    for line in sums.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip('*') == download_filename:
+            return parts[0].lower()
+    return None
 
 
 def download_pywhispercpp_wheel(variant: Optional[str] = None) -> Optional[Path]:
@@ -434,8 +498,8 @@ def download_pywhispercpp_wheel(variant: Optional[str] = None) -> Optional[Path]
     Download pre-built pywhispercpp wheel if available.
 
     Args:
-        variant: Optional variant override ('cuda12'). If None, auto-detects
-                 based on system CUDA. CPU installs come from PyPI, not here.
+        variant: Optional variant ('cuda12' or VULKAN_WHEEL_VARIANT). If None,
+                 auto-detects based on system CUDA. CPU installs come from PyPI, not here.
 
     Returns:
         Path to downloaded wheel file (with pip-compatible name), or None if unavailable/failed.
@@ -463,10 +527,20 @@ def download_pywhispercpp_wheel(variant: Optional[str] = None) -> Optional[Path]
     download_path = variant_cache_dir / download_filename
     install_path = variant_cache_dir / install_filename
 
-    # Check if already cached (check the pip-compatible filename in variant subdirectory)
-    if install_path.exists() and install_path.stat().st_size > 10 * 1024 * 1024:  # >10MB
-        log_info(f"Using cached wheel: {variant}/{install_filename}")
-        return install_path
+    expected_sha256 = _published_wheel_sha256(download_filename)
+
+    # A cached wheel (pip-compatible name in the variant subdirectory) only gets
+    # there after its checksum verified, and published wheels are never
+    # overwritten, so it stays usable offline. Re-check it when the list is reachable.
+    if install_path.exists():
+        if expected_sha256 is None or compute_file_hash(install_path) == expected_sha256:
+            log_info(f"Using cached wheel: {variant}/{install_filename}")
+            return install_path
+        install_path.unlink()
+
+    if expected_sha256 is None:
+        log_debug(f"Pre-built wheel not published or checksum list unavailable: {download_filename}")
+        return None
 
     log_info(f"Downloading pre-built wheel: {download_filename}")
 
@@ -489,17 +563,17 @@ def download_pywhispercpp_wheel(variant: Optional[str] = None) -> Optional[Path]
 
         urllib.request.urlretrieve(wheel_url, download_path, reporthook=show_progress)
 
-        # Verify download
-        if download_path.exists() and download_path.stat().st_size > 10 * 1024 * 1024:
+        # Verify download against the published checksum
+        if download_path.exists() and compute_file_hash(download_path) == expected_sha256:
             # Rename to pip-compatible filename (strip variant suffix)
             if download_path != install_path:
                 if install_path.exists():
                     install_path.unlink()
                 download_path.rename(install_path)
-            log_success(f"Pre-built wheel downloaded: {install_filename}")
+            log_success(f"Pre-built wheel downloaded and verified: {install_filename}")
             return install_path
         else:
-            log_warning("Downloaded wheel appears invalid (too small)")
+            log_warning("Downloaded wheel does not match its published checksum; discarding it")
             if download_path.exists():
                 download_path.unlink()
             return None
@@ -543,6 +617,25 @@ def install_pywhispercpp_from_wheel(pip_bin: Path, wheel_path: Path) -> bool:
         return False
 
 
+def _wheel_native_libs_load(pip_bin: Path) -> bool:
+    """True when the installed pywhispercpp extension and its bundled libraries load.
+
+    pip succeeds even when a library the wheel links against is missing; this
+    catches that while a source build can still take over.
+    """
+    try:
+        result = subprocess.run([str(Path(pip_bin).parent / 'python'), '-c', 'import _pywhispercpp'],
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_warning(f"Could not load the installed wheel: {e}")
+        return False
+    if result.returncode != 0:
+        detail = (result.stderr.strip().splitlines() or ['no output'])[-1]
+        log_warning(f"Installed wheel does not load: {detail}")
+        return False
+    return True
+
+
 # ==================== State Management ====================
 
 def init_state():
@@ -562,6 +655,28 @@ def get_state(key: str) -> str:
         except (json.JSONDecodeError, IOError):
             return ''
     return ''
+
+
+def dependencies_changed_since_setup(backend: str, provider: Optional[str] = None) -> bool:
+    """True when setup recorded a dependency plan for this backend that no longer matches its manifests."""
+    try:
+        from .installation import is_nix_install
+    except ImportError:
+        from installation import is_nix_install
+    if is_nix_install() or os.environ.get('HYPRWHSPR_GENERATION'):
+        return False  # managed releases install a venv per release
+    stored = get_state('dependency_plan_fingerprint')
+    if not stored:
+        return False
+    # Setup picks the GPU manifest by hardware; either one may be installed.
+    variants = {'onnx-asr': (None, 'gpu'), 'faster-whisper': (None, 'cuda')}.get(backend, (None,))
+    try:
+        plans = [resolve_dependency_plan(backend, provider, variant) for variant in variants]
+    except Exception:
+        return False  # no plan for this backend, or unreadable manifests
+    if get_state('dependency_family') != plans[0].family:
+        return False  # backend switched in config without setup; nothing to compare
+    return all(plan.fingerprint != stored for plan in plans)
 
 
 def set_state(key: str, value: str):
@@ -592,6 +707,13 @@ def commit_dependency_state(plan: DependencyPlan):
     })
     if plan.family == 'pywhispercpp' and plan.accelerated_variant:
         data['installed_backend'] = plan.accelerated_variant
+    elif plan.family != 'pywhispercpp':
+        data.pop('installed_backend', None)
+    # Migration to a release install reads this to keep a GPU build a GPU build (#303).
+    if plan.accelerated_variant:
+        data['accelerated_variant'] = plan.accelerated_variant
+    else:
+        data.pop('accelerated_variant', None)
     temp_path = STATE_DIR / f'.{STATE_FILE.name}.{uuid.uuid4().hex}.tmp'
     try:
         temp_path.write_text(json.dumps(data, indent=2), encoding='utf-8')
@@ -665,16 +787,20 @@ def compute_file_hash(file_path: Path) -> str:
 
 
 def check_model_validity(model_file: Path) -> bool:
-    """Check if model file is valid"""
-    if not model_file.exists():
+    """Reject partial/corrupt official models, including files from older installs."""
+    try:
+        from .whisper_models import WHISPER_MODELS
+    except ImportError:
+        from whisper_models import WHISPER_MODELS
+    if not model_file.is_file():
         return False
-
+    name = model_file.name.removeprefix('ggml-').removesuffix('.bin')
+    metadata = WHISPER_MODELS.get(name)
+    if metadata:
+        return _pinned_model_present(model_file, *metadata)
     stored_hash = get_state(f"model_hash_{model_file.name}")
-    if stored_hash and compute_file_hash(model_file) == stored_hash:
-        return True
-
-    # No stored hash: size floor catches truncated downloads and HF error
-    # pages (smallest real model, quantized tiny, is ~31MB)
+    if stored_hash:
+        return compute_file_hash(model_file) == stored_hash
     return model_file.stat().st_size > 20_000_000
 
 
@@ -1080,39 +1206,24 @@ def setup_vulkan_support() -> bool:
     """
     log_info("Setting up Vulkan support...")
 
-    # 1. Install Vulkan dependencies (both runtime and development headers)
+    # 1. Install Vulkan runtime and source-build dependencies (Arch only). Other
+    # distros may not need build tools at all when the pre-built wheel applies;
+    # install_pywhispercpp_vulkan checks them before a source build.
     if shutil.which('pacman'):
         log_info("Installing Vulkan dependencies...")
-        vulkan_pkgs = ['vulkan-headers', 'vulkan-icd-loader', 'shaderc', 'vulkan-tools']
         try:
             result = run_sudo_command(
-                ['pacman', '-S', '--needed', '--noconfirm'] + vulkan_pkgs,
+                ['pacman', '-S', '--needed', '--noconfirm'] + VULKAN_PACMAN_PACKAGES,
                 check=False
             )
             if not result or result.returncode != 0:
                 log_warning("Could not install Vulkan packages, checking for an existing Vulkan setup")
         except Exception as e:
             log_warning(f"Could not install Vulkan dependencies ({e}), checking for an existing Vulkan setup")
-    else:
-        # Check if Vulkan development files are available
-        log_info("Checking for Vulkan development files...")
-        # Look for vulkan headers in common locations
-        vulkan_header_paths = [
-            '/usr/include/vulkan/vulkan.h',
-            '/usr/local/include/vulkan/vulkan.h',
-        ]
-        has_vulkan_dev = any(Path(p).exists() for p in vulkan_header_paths)
-        if not has_vulkan_dev:
-            log_warning("Vulkan development headers not found")
-            log_info("Please install Vulkan development packages:")
-            log_info("  Debian/Ubuntu: sudo apt install libvulkan-dev vulkan-tools shaderc")
-            log_info("  Fedora: sudo dnf install vulkan-headers vulkan-loader-devel shaderc")
-            log_info("  openSUSE: sudo zypper install vulkan-devel shaderc")
-            return False
 
     # 2. Verify Vulkan is now available
     if not shutil.which('vulkaninfo'):
-        log_warning("vulkaninfo not available after installation")
+        log_warning("vulkaninfo not found - install vulkan-tools")
         return False
 
     try:
@@ -1149,7 +1260,7 @@ def setup_python_venv(force_rebuild: bool = False, custom_python: Optional[str] 
     Args:
         force_rebuild: If True, delete and recreate venv even if it exists and Python version matches.
         custom_python: Optional path to Python executable to use for venv creation.
-                       If None, auto-detects a compatible Python (3.14 or earlier).
+                       If None, auto-detects a compatible Python (3.15 or earlier).
     """
     log_info("Setting up Python virtual environment…")
 
@@ -1173,7 +1284,7 @@ def setup_python_venv(force_rebuild: bool = False, custom_python: Optional[str] 
             max_str = f"{MAX_COMPATIBLE_PYTHON[0]}.{MAX_COMPATIBLE_PYTHON[1]}"
             log_error(f"Specified Python {version_str} is not compatible (requires {max_str} or earlier)")
             log_error("ML packages like onnxruntime do not have wheels for this Python version yet.")
-            log_error(f"Please specify a compatible Python, e.g.: --python /usr/bin/python3.14")
+            log_error(f"Please specify a compatible Python, e.g.: --python /usr/bin/python{max_str}")
             sys.exit(1)
         log_info(f"Using specified Python: {custom_python} ({version_str})")
     else:
@@ -1706,6 +1817,16 @@ def execute_dependency_plan(plan: DependencyPlan, custom_python: Optional[str] =
                 log_warning(f'Could not migrate dependency state: {exc}')
         return VENV_DIR / 'bin' / 'pip'
 
+    if plan.family in BACKEND_PYTHON_LIMITS:
+        custom_python = custom_python or _find_compatible_python()[0]
+        version = _get_python_version(custom_python)
+        if version is None:
+            raise DependencyPlanError(f'Cannot determine Python version: {custom_python}')
+        try:
+            check_backend_python(plan.family, version)
+        except ValueError as exc:
+            raise DependencyPlanError(str(exc)) from exc
+
     transaction = VenvTransaction(VENV_DIR).begin()
     try:
         pip_bin = setup_python_venv(custom_python=custom_python)
@@ -2000,6 +2121,16 @@ def install_qwen3_asr_runtime(device: str, force: bool = False) -> bool:
         log_error(
             f'Qwen3-ASR ships pinned x86_64 llama.cpp binaries; this host is '
             f'{platform.machine()}. Select a different backend.')
+        return False
+    if qwen3_asr_runtime.nix_runtime_root() is not None:
+        # Nix owns the sidecar; never download the Ubuntu tarball beside it.
+        if qwen3_asr_runtime.runtime_installed(device):
+            log_success(f'Qwen3-ASR runtime present: {qwen3_asr_runtime.runtime_release()} ({device})')
+            return True
+        log_error(
+            f'The Nix package has no {device} runtime. '
+            f'Set qwen3_asr_device to: {", ".join(qwen3_asr_runtime.packaged_devices())}.'
+        )
         return False
 
     target = qwen3_asr_runtime.runtime_dir(device)
@@ -2372,7 +2503,9 @@ def install_pywhispercpp_rocm(pip_bin: Path) -> Tuple[bool, bool]:
 def install_pywhispercpp_vulkan(pip_bin: Path) -> bool:
     """Install pywhispercpp with Vulkan support.
 
-    Uses GGML_VULKAN=1 environment variable to enable Vulkan acceleration.
+    Installs the pre-built Vulkan wheel when one exists for this Python and
+    glibc is at least VULKAN_WHEEL_MIN_GLIBC, otherwise builds from source
+    with GGML_VULKAN=1.
     Works with AMD/Intel/ARM GPUs (discrete and integrated).
 
     Returns:
@@ -2380,6 +2513,25 @@ def install_pywhispercpp_vulkan(pip_bin: Path) -> bool:
         False if installation failed
     """
     log_info("Installing pywhispercpp with Vulkan support...")
+
+    glibc = _glibc_version()
+    if glibc is not None and glibc >= VULKAN_WHEEL_MIN_GLIBC:
+        wheel_path = download_pywhispercpp_wheel(VULKAN_WHEEL_VARIANT)
+        if wheel_path:
+            if install_pywhispercpp_from_wheel(pip_bin, wheel_path) and _wheel_native_libs_load(pip_bin):
+                return True
+            log_warning("Pre-built wheel failed, falling back to source build...")
+    else:
+        required = '.'.join(map(str, VULKAN_WHEEL_MIN_GLIBC))
+        log_info(f"Pre-built Vulkan wheel needs glibc {required} or newer; building from source")
+
+    missing = _missing_vulkan_build_tools()
+    if missing:
+        log_warning(f"Cannot build with Vulkan, missing: {', '.join(missing)}")
+        for hint in VULKAN_BUILD_PACKAGE_HINTS:
+            log_info(f"  {hint}")
+        return False
+
     install_system_dependencies()
 
     if not _prepare_pywhispercpp_sources():
@@ -2431,6 +2583,28 @@ def _file_matches(path: Path, size: int, digest: str) -> bool:
             and compute_file_hash(path) == digest)
 
 
+_verified_models = set()
+
+
+def _pinned_model_present(path: Path, size: int, digest: str) -> bool:
+    """Size check, then a recorded or once-per-process hash: loads run this repeatedly."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not path.is_file() or st.st_size != size:
+        return False
+    if get_state(f'model_hash_{path.name}') == digest:
+        return True
+    key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns, digest)
+    if key in _verified_models:
+        return True
+    if compute_file_hash(path) != digest:
+        return False
+    _verified_models.add(key)
+    return True
+
+
 def _qwen3_model_present(path: Path, size: int, digest: str) -> bool:
     """Is this model already installed, without re-hashing gigabytes?
 
@@ -2448,21 +2622,52 @@ def _qwen3_model_present(path: Path, size: int, digest: str) -> bool:
     return True
 
 
-def _qwen3_progress(role: str):
-    """urlretrieve reporthook mirroring download_pywhispercpp_model's output."""
-    def show_progress(block_num, block_size, total_size):
-        if not OutputController.is_progress_enabled():
-            return
-        downloaded = block_num * block_size
-        percent = min(100, (downloaded * 100) // total_size) if total_size > 0 else 0
-        size_mb = total_size / (1024 * 1024) if total_size > 0 else 0
-        downloaded_mb = min(downloaded, total_size or downloaded) / (1024 * 1024)
-        OutputController.write(
-            f"\r[INFO] {role}: {downloaded_mb:.1f}/{size_mb:.1f} MB ({percent}%)",
-            VerbosityLevel.NORMAL, flush=True)
-        if total_size > 0 and downloaded >= total_size:
+MODEL_DOWNLOAD_TIMEOUT = 60
+_DOWNLOAD_CHUNK = 1024 * 1024
+
+
+def _stream_model(url: str, destination: Path, size: int, label: str) -> None:
+    """Stream a pinned file; a stalled connection or read raises after the timeout."""
+    received = 0
+    shown = False
+    try:
+        with urllib.request.urlopen(url, timeout=MODEL_DOWNLOAD_TIMEOUT) as response, \
+                destination.open('xb') as output:
+            while True:
+                # One byte past the pinned size is enough to detect an oversized body.
+                block = response.read(min(_DOWNLOAD_CHUNK, size - received + 1))
+                if not block:
+                    break
+                received += len(block)
+                if received > size:
+                    raise RuntimeError('the server sent more data than the model holds')
+                output.write(block)
+                if OutputController.is_progress_enabled():
+                    shown = True
+                    OutputController.write(
+                        f"\r[INFO] {label}: {received / 2**20:.1f}/{size / 2**20:.1f} MB "
+                        f"({received * 100 // size}%)", VerbosityLevel.NORMAL, flush=True)
+    finally:
+        if shown:
             OutputController.write("\n", VerbosityLevel.NORMAL, flush=True)
-    return show_progress
+    if received < size:
+        raise RuntimeError(f'the download ended early ({received} of {size} bytes)')
+
+
+def _download_problem(exc: BaseException) -> str:
+    # urlopen wraps connect timeouts in URLError; read timeouts arrive bare.
+    if isinstance(getattr(exc, 'reason', exc), TimeoutError):
+        return f'no data arrived for {MODEL_DOWNLOAD_TIMEOUT} seconds'
+    return str(exc) or type(exc).__name__
+
+
+CHECKSUM_MISMATCH = 'the download is corrupt: its checksum does not match the published one'
+
+
+def _verified_download(partial: Path, size: int, digest: str) -> None:
+    log_info("Verifying model integrity…")
+    if not _file_matches(partial, size, digest):
+        raise RuntimeError(CHECKSUM_MISMATCH)
 
 
 def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
@@ -2476,22 +2681,22 @@ def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
     partials = []
     try:
         for role in ('decoder', 'projector'):
-            filename, size, digest = metadata[role]
-            destination = QWEN3_ASR_MODELS_DIR / filename
+            remote_path, size, digest = metadata[role]
+            local_name = Path(remote_path).name
+            destination = QWEN3_ASR_MODELS_DIR / local_name
+            if destination.exists():
+                log_info("Verifying model integrity…")
             if _qwen3_model_present(destination, size, digest):
-                log_success(f"Qwen3-ASR {role} present: {filename}")
+                log_success(f"Qwen3-ASR {role} present: {local_name}")
                 installed.append(destination)
                 continue
-            partial = destination.with_name(destination.name + '.partial')
+            partial = destination.with_name(f'.{destination.name}.{uuid.uuid4().hex}.partial')
             partials.append(partial)
-            partial.unlink(missing_ok=True)
             url = (f"https://huggingface.co/{metadata['repo']}/resolve/"
-                   f"{metadata['revision']}/{filename}")
-            log_info(f"Downloading Qwen3-ASR {role}: {filename}")
-            urllib.request.urlretrieve(url, partial,
-                                       reporthook=_qwen3_progress(role))
-            if not _file_matches(partial, size, digest):
-                raise RuntimeError(f"{filename} failed pinned size/SHA-256 validation")
+                   f"{metadata['revision']}/{remote_path}")
+            log_info(f"Downloading Qwen3-ASR {role}: {local_name}")
+            _stream_model(url, partial, size, role)
+            _verified_download(partial, size, digest)
             partial.replace(destination)
             set_state(f'model_hash_{destination.name}', digest)
             installed.append(destination)
@@ -2509,83 +2714,97 @@ def download_qwen3_asr_model(model_name: str = '1.7b-q8_0') -> bool:
         log_success(f"Qwen3-ASR model installed: {model_name}")
         return True
     except Exception as exc:
-        log_error(f"Failed to download Qwen3-ASR model {model_name}: {exc}")
-        for partial in partials:
-            partial.unlink(missing_ok=True)
+        log_error(f"Qwen3-ASR model {model_name} failed: {_download_problem(exc)}")
+        log_info(f"Retry with: hyprwhspr model download {model_name}")
         return False
+    finally:
+        for partial in partials:
+            _cleanup_model_partial(partial)
+
+
+def _cleanup_model_partial(partial: Path) -> None:
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:
+        log_warning(f"Could not remove partial download {partial}: {exc}")
+
 
 VAD_MODEL_FILENAME = 'ggml-silero-v5.1.2.bin'
-VAD_MODEL_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_MODEL_FILENAME}"
+# Upstream LFS metadata from ggml-org/whisper-vad at this revision.
+VAD_MODEL_REVISION = '9ffd54a1e1ee413ddf265af9913beaf518d1639b'
+VAD_MODEL_METADATA = (885098, '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf')
+VAD_MODEL_URL = (f"https://huggingface.co/ggml-org/whisper-vad/resolve/"
+                 f"{VAD_MODEL_REVISION}/{VAD_MODEL_FILENAME}")
+
+
+def check_vad_model_validity(path: Path) -> bool:
+    return _file_matches(path, *VAD_MODEL_METADATA)
 
 
 def download_vad_model() -> bool:
     """Download the Silero VAD model for whisper.cpp native VAD. Never raises."""
+    partial = None
     try:
         PYWHISPERCPP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
         vad_file = PYWHISPERCPP_MODELS_DIR / VAD_MODEL_FILENAME
 
-        # ~2MB model; anything tiny is a failed/partial download
         if vad_file.exists():
-            if vad_file.stat().st_size > 500_000:
-                return True
+            log_info("Verifying model integrity…")
+        if check_vad_model_validity(vad_file):
+            return True
+        if vad_file.exists():
             log_warning("Existing VAD model appears invalid; re-downloading")
-            vad_file.unlink()
 
+        partial = vad_file.with_name(f'.{vad_file.name}.{uuid.uuid4().hex}.partial')
         log_info(f"Fetching {VAD_MODEL_URL}")
-        urllib.request.urlretrieve(VAD_MODEL_URL, vad_file)
-
-        if vad_file.stat().st_size <= 500_000:
-            log_error("Downloaded VAD model appears invalid")
-            vad_file.unlink()
-            return False
-
+        _stream_model(VAD_MODEL_URL, partial, VAD_MODEL_METADATA[0], 'VAD model')
+        _verified_download(partial, *VAD_MODEL_METADATA)
+        partial.replace(vad_file)
         log_success("Silero VAD model downloaded")
         return True
     except Exception as e:
-        log_error(f"Failed to download Silero VAD model: {e}")
+        log_error(f"Silero VAD model failed: {_download_problem(e)}")
+        log_info("It retries when the service restarts.")
         return False
+    finally:
+        if partial is not None:
+            _cleanup_model_partial(partial)
 
 
 def download_pywhispercpp_model(model_name: str = 'base') -> bool:
-    """Download pywhispercpp model with progress feedback"""
-    log_info(f"Downloading pywhispercpp model: {model_name}…")
-    
+    """Download, verify and atomically publish a pinned whisper.cpp model."""
+    try:
+        from .whisper_models import WHISPER_MODELS, WHISPER_MODEL_REVISION
+    except ImportError:
+        from whisper_models import WHISPER_MODELS, WHISPER_MODEL_REVISION
+    if model_name not in WHISPER_MODELS:
+        log_error(f"Unsupported whisper.cpp model: {model_name}")
+        return False
+    size, digest = WHISPER_MODELS[model_name]
+
     PYWHISPERCPP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model_file = PYWHISPERCPP_MODELS_DIR / f'ggml-{model_name}.bin'
-    model_url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model_name}.bin"
-    
-    if check_model_validity(model_file):
-        log_success(f"pywhispercpp model present: {model_name}")
-        return True
-
     if model_file.exists():
+        log_info("Verifying model integrity…")
+        if check_model_validity(model_file):
+            log_success(f"pywhispercpp model present: {model_name}")
+            return True
         log_warning(f"Existing {model_name} model appears invalid; re-downloading")
-        model_file.unlink()
-    
+
+    # Unique per attempt so overlapping downloads never share or delete each other's file
+    partial = model_file.with_name(f'.{model_file.name}.{uuid.uuid4().hex}.partial')
+    remote_name = 'large-v3' if model_name == 'large' else model_name
+    model_url = (f"https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+                 f"{WHISPER_MODEL_REVISION}/ggml-{remote_name}.bin")
+    log_info(f"Downloading pywhispercpp model: {model_name}…")
     log_info(f"Fetching {model_url}")
     try:
-        def show_progress(block_num, block_size, total_size):
-            """Callback to show download progress"""
-            if not OutputController.is_progress_enabled():
-                return
-            
-            downloaded = block_num * block_size
-            percent = min(100, (downloaded * 100) // total_size) if total_size > 0 else 0
-            size_mb = total_size / (1024 * 1024) if total_size > 0 else 0
-            downloaded_mb = downloaded / (1024 * 1024)
-            
-            # Show progress on same line
-            progress_msg = f"\r[INFO] Downloading: {downloaded_mb:.1f}/{size_mb:.1f} MB ({percent}%)"
-            OutputController.write(progress_msg, VerbosityLevel.NORMAL, flush=True)
-            
-            if downloaded >= total_size and total_size > 0:
-                OutputController.write("\n", VerbosityLevel.NORMAL, flush=True)  # New line when complete
-        
-        urllib.request.urlretrieve(model_url, model_file, reporthook=show_progress)
-        
-        # Store hash for future validation
-        model_hash = compute_file_hash(model_file)
-        set_state(f"model_hash_{model_file.name}", model_hash)
+        # Download beside the model and rename into place, so a service starting
+        # mid-download never loads a half-written file (whisper.cpp would segfault).
+        _stream_model(model_url, partial, size, 'Downloading')
+        _verified_download(partial, size, digest)
+        partial.replace(model_file)
+        set_state(f"model_hash_{model_file.name}", digest)
 
         # Recorded for every install flavour: cli/uninstall.py --purge selects
         # models purely by receipt kind, so an unrecorded model is never removed.
@@ -2600,34 +2819,31 @@ def download_pywhispercpp_model(model_name: str = 'base') -> bool:
         except ImportError as exc:
             log_warning(f'Model downloaded, but ownership could not be recorded: {exc}')
 
-        log_success(f"pywhispercpp model downloaded: {model_name}")
+        log_success(f"pywhispercpp model ready: {model_name}")
         return True
     except Exception as e:
-        log_error(f"Failed to download pywhispercpp model {model_name}: {e}")
+        log_error(f"Model {model_name} failed: {_download_problem(e)}")
+        log_info(f"Retry with: hyprwhspr model download {model_name}")
         return False
+    finally:
+        # Also runs on Ctrl+C; each attempt's staging name is unique, so nothing else reclaims it
+        _cleanup_model_partial(partial)
 
 
 _COHERE_DOWNLOAD_SCRIPT = r'''
 import os, traceback
 try:
+    from huggingface_hub import snapshot_download
     try:
         from huggingface_hub import enable_progress_bars
         enable_progress_bars()
     except ImportError:
         pass
-    from transformers import AutoProcessor, AutoModelForSpeechSeq2Seq
-    import torch, sys
-    model_id = "CohereLabs/cohere-transcribe-03-2026"
-    token = os.environ.get("HF_TOKEN") or None
-    print("Downloading processor...", flush=True)
-    AutoProcessor.from_pretrained(model_id, trust_remote_code=True, token=token)
-    print("Downloading model weights (~4 GB)...", flush=True)
-    sys.stdout.flush()
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(
-        model_id, trust_remote_code=True, dtype=torch.bfloat16,
-        low_cpu_mem_usage=True, token=token,
+    snapshot_download(
+        os.environ["HYPRWHSPR_COHERE_REPO"],
+        revision=os.environ["HYPRWHSPR_COHERE_REVISION"],
+        ignore_patterns=os.environ["HYPRWHSPR_COHERE_IGNORE"].split(","),
     )
-    del model
     print("Model downloaded and cached successfully", flush=True)
 except BaseException:
     diagnostic = traceback.format_exc()
@@ -2638,18 +2854,70 @@ except BaseException:
     raise
 '''
 
+def choose_cohere_model(config=None, setting=None):
+    """The model the service will load, and why auto picked it."""
+    if config is None:
+        try:
+            from .config_manager import ConfigManager
+        except ImportError:
+            from config_manager import ConfigManager
+        config = ConfigManager()
+    setting = setting or config.get_setting('cohere_transcribe_model', 'auto')
+    device = config.get_setting('cohere_transcribe_device', 'auto')
+    if setting in COHERE_MODELS:
+        return setting, ''
+    if device == 'cpu':
+        return resolve_cohere_model(setting, device), 'CPU set in config'
+    try:
+        from .installation import is_nix_install
+    except ImportError:
+        from installation import is_nix_install
+    if is_nix_install():
+        return resolve_cohere_model(setting, 'cpu'), 'Nix package runs on CPU'
+    vram = gpu_memory_bytes()
+    model = resolve_cohere_model(setting, device, vram > 0, vram)
+    if not vram:
+        return model, 'no NVIDIA GPU'
+    return model, f'{round(vram / 1024 ** 3)} GB NVIDIA GPU'
 
-def download_cohere_transcribe_model(hf_token: Optional[str] = None) -> Tuple[bool, Optional[str]]:
-    """Download Cohere weights through the managed venv without a fixed timeout."""
-    venv_python = VENV_DIR / 'bin' / 'python'
-    if not venv_python.exists():
-        return False, f'Cohere Transcribe venv not found at {venv_python}'
-    env = {**os.environ, 'PYTHONUNBUFFERED': '1'}
+
+def resolve_cohere_install_model(config=None, setting=None) -> str:
+    return choose_cohere_model(config, setting)[0]
+
+
+def cohere_python() -> Tuple[Optional[Path], str]:
+    """The Python that downloads Cohere weights, or None and how to get one."""
+    try:
+        from .installation import is_nix_install, NIX_REPAIR_HINT
+    except ImportError:
+        from installation import is_nix_install, NIX_REPAIR_HINT
+    if is_nix_install():
+        environment = os.environ.get('HYPRWHSPR_BACKEND_ENV')
+        python = Path(environment) / 'bin' / 'python' if environment else None
+        hint = NIX_REPAIR_HINT
+    else:
+        python = VENV_DIR / 'bin' / 'python'
+        hint = 'Cohere Transcribe is not installed. Run: hyprwhspr setup'
+    return (python, '') if python and python.exists() else (None, hint)
+
+
+def download_cohere_transcribe_model(model: str) -> Tuple[bool, Optional[str]]:
+    """Download pinned weights through the installation's Python environment."""
+    try:
+        from .installation import is_nix_install, NIX_REPAIR_HINT
+    except ImportError:
+        from installation import is_nix_install, NIX_REPAIR_HINT
+    nix = is_nix_install()
+    venv_python, hint = cohere_python()
+    if venv_python is None:
+        return False, hint
+    repo, revision = COHERE_MODELS[model][:2]
+    env = {**os.environ, 'PYTHONUNBUFFERED': '1',
+           'HYPRWHSPR_COHERE_REPO': repo, 'HYPRWHSPR_COHERE_REVISION': revision,
+           'HYPRWHSPR_COHERE_IGNORE': ','.join(COHERE_DOWNLOAD_IGNORE)}
     # Hugging Face retries/resumes files itself; this only bounds a stalled read,
     # not the total multi-gigabyte download duration.
     env.setdefault('HF_HUB_DOWNLOAD_TIMEOUT', '60')
-    if hf_token:
-        env['HF_TOKEN'] = hf_token
     diagnostic_file = tempfile.NamedTemporaryFile(
         prefix='hyprwhspr-cohere-download-', suffix='.log', delete=False)
     diagnostic_file.close()
@@ -2665,6 +2933,8 @@ def download_cohere_transcribe_model(hf_token: Optional[str] = None) -> Tuple[bo
         except OSError:
             detail = str(exc)
         detail = detail or str(exc)
+        if nix and ('ModuleNotFoundError' in detail or 'ImportError' in detail):
+            detail += '\n' + NIX_REPAIR_HINT
         return False, f'Cohere Transcribe model download failed:\n{detail}'
     finally:
         try:
@@ -2688,7 +2958,7 @@ def _complete_pywhispercpp_cpu_fallback(created_items: dict) -> str:
 # ==================== Main Installation Function ====================
 
 def install_backend(backend_type: str, cleanup_on_failure: bool = True, force_rebuild: bool = False,
-                    custom_python: Optional[str] = None) -> bool:
+                    custom_python: Optional[str] = None, cohere_model: Optional[str] = None) -> bool:
     """
     Main function to install backend.
 
@@ -2697,7 +2967,7 @@ def install_backend(backend_type: str, cleanup_on_failure: bool = True, force_re
         cleanup_on_failure: Whether to clean up partial installations on failure
         force_rebuild: If True, delete and recreate venv even if it exists
         custom_python: Optional path to Python executable to use for venv creation.
-                       If None, auto-detects a compatible Python (3.14 or earlier).
+                       If None, auto-detects a compatible Python (3.15 or earlier).
 
     Returns:
         True if installation succeeded, False otherwise
@@ -2817,16 +3087,11 @@ def install_backend(backend_type: str, cleanup_on_failure: bool = True, force_re
                 set_install_state('failed', error_msg)
                 return False
 
-            log_info("Downloading Cohere Transcribe model from HuggingFace (~4 GB)...")
+            model = resolve_cohere_install_model(setting=cohere_model)
+            _, _, label, size = COHERE_MODELS[model]
+            log_info(f"Downloading Cohere {label} from Hugging Face ({size})...")
             log_info("This may take several minutes depending on your connection speed.")
-            hf_token = None
-            try:
-                from credential_manager import get_credential
-                hf_token = get_credential('huggingface')
-            except Exception:
-                pass
-
-            downloaded, diagnostic = download_cohere_transcribe_model(hf_token)
+            downloaded, diagnostic = download_cohere_transcribe_model(model)
             if downloaded:
                 log_success("Cohere Transcribe model downloaded and cached")
             else:
@@ -3143,7 +3408,10 @@ def install_backend(backend_type: str, cleanup_on_failure: bool = True, force_re
         
         # Installation successful
         set_install_state('completed')
-        log_success(f"{backend_type.upper()} backend installation completed!")
+        if requested_variant == 'cpu' and (enable_cuda or enable_rocm or enable_vulkan):
+            log_warning(f"{backend_type.upper()} build failed; installed CPU-only instead.")
+        else:
+            log_success(f"{backend_type.upper()} backend installation completed!")
         return True
         
     except KeyboardInterrupt:

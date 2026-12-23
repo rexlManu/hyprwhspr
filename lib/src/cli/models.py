@@ -19,15 +19,15 @@ except ImportError:
     from paths import RECORDING_CONTROL_FILE, MODEL_UNLOADED_FILE
 
 try:
-    from ..backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR,
+    from ..backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR, cohere_python as _cohere_python,
                                      download_cohere_transcribe_model as _download_cohere,
                                      download_qwen3_asr_model as _download_qwen,
-                                     set_install_state)
+                                     resolve_cohere_install_model, set_install_state)
 except ImportError:
-    from backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR,
+    from backend_installer import (VENV_DIR, PYWHISPERCPP_MODELS_DIR, cohere_python as _cohere_python,
                                    download_cohere_transcribe_model as _download_cohere,
                                    download_qwen3_asr_model as _download_qwen,
-                                   set_install_state)
+                                   resolve_cohere_install_model, set_install_state)
 
 try:
     from ..qwen3_asr_runtime import QWEN3_ASR_MODELS
@@ -35,14 +35,9 @@ except ImportError:
     from qwen3_asr_runtime import QWEN3_ASR_MODELS
 
 try:
-    from ..backend_utils import normalize_backend, COHERE_LANGUAGES
+    from ..backend_utils import normalize_backend, COHERE_LANGUAGES, COHERE_MODELS, cohere_cache_dir, cohere_model_cached
 except ImportError:
-    from backend_utils import normalize_backend, COHERE_LANGUAGES
-
-try:
-    from ..credential_manager import get_credential
-except ImportError:
-    from credential_manager import get_credential
+    from backend_utils import normalize_backend, COHERE_LANGUAGES, COHERE_MODELS, cohere_cache_dir, cohere_model_cached
 
 try:
     from ..output_control import (log_info, log_success, log_warning, log_error,
@@ -120,7 +115,6 @@ def model_command(action: str, model_name: str = None) -> bool:
     backend = normalize_backend(config.get_setting('transcription_backend', 'pywhispercpp'))
 
     explicit_model = model_name
-    model_name = model_name or 'base'
 
     if action == 'download' and orukeet_needs_onnx(explicit_model, backend):
         return False
@@ -145,14 +139,12 @@ def model_command(action: str, model_name: str = None) -> bool:
         if backend in ('rest-api', 'realtime-ws'):
             log_error(f"Model reload not applicable for backend: {backend}")
             return False
-        if not MODEL_UNLOADED_FILE.exists():
-            log_warning("Model does not appear to be unloaded.")
-            log_info("Use this after: hyprwhspr model unload")
-            return False
+        # No marker check: an idle unload leaves none. The service answers
+        # "Model already loaded" when there is nothing to do.
         log_info("Sending model reload request to service...")
         success = _send_model_control('model_reload')
         if success:
-            log_success("Model reload requested — service will load model back into memory.")
+            log_success("Model reload requested — the service loads it if it is unloaded.")
         return success
 
     if backend == 'parakeet-cpp':
@@ -181,9 +173,14 @@ def model_command(action: str, model_name: str = None) -> bool:
         if action == 'download':
             return _download_qwen(selected)
         if action == 'list':
+            notes = {
+                '1.7b-q8_0': 'recommended',
+                'oruk-fourier-2b': 'English only, non-commercial',
+            }
             print("Available Qwen3-ASR models (decoder + projector):")
             for name in QWEN3_ASR_MODELS:
-                marker = " (recommended)" if name == '1.7b-q8_0' else ""
+                note = notes.get(name)
+                marker = f" ({note})" if note else ""
                 print(f"  - {name}{marker}")
             return True
         if action == 'status':
@@ -194,7 +191,8 @@ def model_command(action: str, model_name: str = None) -> bool:
 
     if backend == 'faster-whisper':
         if action == 'download':
-            return download_faster_whisper_model(model_name)
+            return download_faster_whisper_model(
+                explicit_model or config.get_setting('faster_whisper_model') or 'base')
         elif action == 'list':
             list_faster_whisper_models()
             return True
@@ -224,19 +222,19 @@ def model_command(action: str, model_name: str = None) -> bool:
             return False
     elif backend == 'cohere-transcribe':
         if action == 'list':
-            list_cohere_transcribe_models()
+            list_cohere_transcribe_models(config)
             return True
         elif action == 'status':
             cohere_transcribe_model_status(config)
             return True
         elif action == 'download':
-            return download_cohere_transcribe_model()
+            return download_cohere_transcribe_model(explicit_model, config)
         else:
             log_error(f"Unknown model action: {action}")
             return False
     elif backend in ('pywhispercpp', 'cpu', 'nvidia', 'amd', 'vulkan'):
         if action == 'download':
-            return download_model(model_name)
+            return download_model(explicit_model or config.get_setting('model') or 'base')
         elif action == 'list':
             list_models()
             return True
@@ -300,19 +298,27 @@ def qwen3_asr_model_status(config=None):
     `hyprwhspr status`.
     """
     try:
-        from ..qwen3_asr_runtime import (DEFAULT_MODEL, LLAMA_CPP_RELEASE,
-                                         QWEN3_ASR_DEVICES, model_installed,
-                                         runtime_installed)
+        from ..installation import NIX_REPAIR_HINT, is_nix_install
+        from ..qwen3_asr_runtime import (DEFAULT_MODEL, QWEN3_ASR_DEVICES,
+                                         model_installed, nix_runtime_root,
+                                         runtime_installed, runtime_release)
     except ImportError:
-        from qwen3_asr_runtime import (DEFAULT_MODEL, LLAMA_CPP_RELEASE,
-                                       QWEN3_ASR_DEVICES, model_installed,
-                                       runtime_installed)
+        from installation import NIX_REPAIR_HINT, is_nix_install
+        from qwen3_asr_runtime import (DEFAULT_MODEL, QWEN3_ASR_DEVICES,
+                                       model_installed, nix_runtime_root,
+                                       runtime_installed, runtime_release)
     devices = [d for d in QWEN3_ASR_DEVICES if runtime_installed(d)]
     if devices:
-        log_success(f"llama.cpp runtime {LLAMA_CPP_RELEASE}: {', '.join(devices)}")
+        log_success(f"llama.cpp runtime {runtime_release()}: {', '.join(devices)}")
     else:
-        log_warning(f"llama.cpp runtime {LLAMA_CPP_RELEASE} is not installed")
-        log_info("Run 'hyprwhspr setup' to install the Qwen3-ASR sidecar.")
+        log_warning(f"llama.cpp runtime {runtime_release()} is not installed")
+        if nix_runtime_root() is not None:
+            # The package ships the runtime; its store path is broken or gone.
+            log_info(NIX_REPAIR_HINT)
+        elif is_nix_install():
+            log_info('Add "qwen3-asr" to services.hyprwhspr.extraBackends, or install .#hyprwhspr-qwen.')
+        else:
+            log_info("Run 'hyprwhspr setup' to install the Qwen3-ASR sidecar.")
 
     # Only the configured pair is a health signal; the others are alternatives,
     # so warning about them made every healthy install look broken.
@@ -375,25 +381,30 @@ def list_onnx_asr_models():
 # ==================== Cohere Transcribe Model Commands ====================
 
 def cohere_transcribe_model_status(config=None):
-    """Check Cohere Transcribe model in Hugging Face cache (~/.cache/huggingface/hub/)"""
-    hf_hub_dir = Path.home() / '.cache' / 'huggingface' / 'hub'
-    model_cache = hf_hub_dir / 'models--CohereLabs--cohere-transcribe-03-2026'
-
-    if not model_cache.exists():
-        log_warning("Cohere Transcribe model not found in ~/.cache/huggingface/hub/")
-        log_info("Re-run: hyprwhspr setup and select cohere-transcribe to download the model.")
-        return
-
-    total_bytes = sum(f.stat().st_size for f in model_cache.rglob('*') if f.is_file())
-    size_gb = total_bytes / (1024 ** 3)
-    log_success(f"  {model_cache.name} ({size_gb:.1f} GB)")
-
-    # This model has no language detection, so the effective language is worth
-    # showing: it is otherwise only visible in the journal.
+    """Report cached Cohere Transcribe models and the effective language."""
     config = config or ConfigManager(verbose=False)
+    setting = config.get_setting('cohere_transcribe_model', 'auto')
+    found = False
+    for model, (_, _, label, _) in COHERE_MODELS.items():
+        cache = cohere_cache_dir(model)
+        if cohere_model_cached(model):
+            found = True
+            total = sum(f.stat().st_size for f in cache.rglob('*') if f.is_file())
+            log_success(f"  {label} ({total / 1024 ** 3:.1f} GB)")
+        elif cache.exists():
+            log_warning(f"  {label} is incomplete. Run: hyprwhspr model download {model}")
+    if not found:
+        log_warning("No Cohere Transcribe model downloaded.")
+        log_info("Run: hyprwhspr model download")
+    log_info(f"  Model setting: {setting}")
+
+    legacy = cohere_cache_dir('2.0').with_name('models--CohereLabs--cohere-transcribe-03-2026')
+    if legacy.exists():
+        log_info(f"  Unused: {legacy.name}. Delete it to free space.")
+
     language = (config.get_setting('language', None) or '').lower()
     if not language:
-        log_info("  Language: en (default; this model cannot auto-detect)")
+        log_info("  Language: auto-detect")
     elif language in COHERE_LANGUAGES:
         log_info(f"  Language: {language}")
     else:
@@ -401,42 +412,53 @@ def cohere_transcribe_model_status(config=None):
         log_info(f"  Supported: {' '.join(COHERE_LANGUAGES)}")
 
 
-def list_cohere_transcribe_models():
-    """List Cohere Transcribe model (single model)."""
-    print("Cohere Transcribe model:\n")
-    print("  - CohereLabs/cohere-transcribe-03-2026  (~4 GB, downloaded during setup)")
+def list_cohere_transcribe_models(config=None):
+    """List Cohere Transcribe models."""
+    config = config or ConfigManager(verbose=False)
+    setting = config.get_setting('cohere_transcribe_model', 'auto')
+    print("Cohere Transcribe models:\n")
+    for model, (repo, _, label, size) in COHERE_MODELS.items():
+        marker = "  (selected)" if model == setting else ""
+        print(f"  - {model:<9} {label}  {size}{marker}")
+    marker = "  (selected)" if setting not in COHERE_MODELS else ""
+    auto = resolve_cohere_install_model(config, 'auto')
+    print(f"  - {'auto':<9} 2.0 on NVIDIA with 6 GB or more, else Nano · here: {COHERE_MODELS[auto][2]}{marker}")
     print()
     print("Storage: ~/.cache/huggingface/hub/")
-    print("To check cache status: hyprwhspr model status")
-    print("Precision: bfloat16 on GPU (default), float32 on CPU")
+    print("Precision: bfloat16 on GPU, float32 on CPU")
 
 
-def download_cohere_transcribe_model():
-    """Download (or re-download) the Cohere Transcribe model weights."""
-    hf_token = get_credential('huggingface') or None
-    if not hf_token:
-        log_warning("No HuggingFace token found.")
-        log_info("Run hyprwhspr setup to provide your token, or accept the model license at:")
-        log_info("  https://huggingface.co/CohereLabs/cohere-transcribe-03-2026")
+def ensure_cohere_model(setting=None, config=None):
+    """Download the Cohere model the service will load unless it is already cached."""
+    model = resolve_cohere_install_model(config, setting)
+    if cohere_model_cached(model):
+        log_success(f"Cohere {COHERE_MODELS[model][2]} ready")
+        return True
+    return download_cohere_transcribe_model(model, config)
+
+
+def download_cohere_transcribe_model(explicit_model=None, config=None):
+    """Download (or resume) the selected Cohere Transcribe model."""
+    if explicit_model and explicit_model != 'auto' and explicit_model not in COHERE_MODELS:
+        log_error(f"Unknown Cohere model: {explicit_model}. Choose: auto, {', '.join(COHERE_MODELS)}")
         return False
-
-    venv_python = VENV_DIR / 'bin' / 'python'
-    if not venv_python.exists():
-        log_error("Cohere Transcribe venv not found. Run: hyprwhspr setup")
+    python, hint = _cohere_python()
+    if python is None:
+        log_error(hint)  # nothing to resume: the environment itself is missing
         return False
-
-    log_info("Downloading Cohere Transcribe model (~4 GB)...")
-    success, diagnostic = _download_cohere(hf_token)
+    model = explicit_model if explicit_model in COHERE_MODELS else resolve_cohere_install_model(config, explicit_model)
+    _, _, label, size = COHERE_MODELS[model]
+    log_info(f"Downloading Cohere {label} ({size})...")
+    success, diagnostic = _download_cohere(model)
     if success:
         log_success("Model downloaded and cached successfully")
         set_install_state('completed')
         return True
-    else:
-        error = diagnostic or "Download failed — check your HuggingFace token and license acceptance"
-        log_error(error)
-        set_install_state('failed', error)
-        log_info("Run this command again to resume the cached download.")
-        return False
+    error = diagnostic or "Download failed"
+    log_error(error)
+    set_install_state('failed', error)
+    log_info("Run this command again to resume the cached download.")
+    return False
 
 
 # ==================== faster-whisper Model Commands ====================

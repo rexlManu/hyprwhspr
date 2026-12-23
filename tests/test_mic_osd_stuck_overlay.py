@@ -14,6 +14,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# Import before patch.dict(sys.modules): numpy cannot be reloaded once evicted.
+import numpy  # noqa: F401,E402
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -47,6 +50,7 @@ class MicOSDStuckOverlayTests(unittest.TestCase):
             "gi": types.SimpleNamespace(require_version=lambda *args: None),
             "gi.repository": types.SimpleNamespace(Gtk=types.SimpleNamespace(), GLib=glib),
             "mic_osd.window": types.SimpleNamespace(OSDWindow=mock.Mock(), load_css=mock.Mock()),
+            "mic_osd.window_x11": types.SimpleNamespace(OSDWindow=mock.Mock(), load_css=mock.Mock()),
             "mic_osd.audio": audio_module,
             "mic_osd.visualizations": types.SimpleNamespace(VISUALIZATIONS={"waveform": object}),
             "mic_osd.theme": types.SimpleNamespace(ThemeWatcher=mock.Mock()),
@@ -110,6 +114,17 @@ class MicOSDStuckOverlayTests(unittest.TestCase):
                 self.assertFalse(app.visible)
                 app.window.set_visible.assert_called_once_with(False)
                 self.rearm.assert_not_called()
+
+    def test_theme_poll_runs_only_while_visible(self):
+        app = self._show_recording()
+        app.theme_watcher = watcher = mock.Mock()
+        app.visible = False
+        app._show()
+        watcher.resume.assert_called_once()
+        app.window.set_preview_text.side_effect = RuntimeError("gtk teardown")
+        with mock.patch("builtins.print"):
+            app._hide()
+        watcher.stop.assert_called_once()
 
 
 if __name__ == "__main__":

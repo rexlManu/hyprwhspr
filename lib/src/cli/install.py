@@ -17,19 +17,24 @@ except ImportError:
     from config_manager import ConfigManager
 
 try:
+    from ..installation import tray_command as stable_tray_command
+except ImportError:
+    from installation import tray_command as stable_tray_command
+
+try:
     from ..paths import CONFIG_FILE
 except ImportError:
     from paths import CONFIG_FILE
 
 try:
-    from ..backend_utils import BACKEND_IMPORT_MODULES, LOCAL_INSTALL_BACKENDS, normalize_backend
+    from ..backend_utils import BACKEND_IMPORT_MODULES, LOCAL_INSTALL_BACKENDS, normalize_backend, COHERE_MODEL_CHOICES, COHERE_MODELS
 except ImportError:
-    from backend_utils import BACKEND_IMPORT_MODULES, LOCAL_INSTALL_BACKENDS, normalize_backend
+    from backend_utils import BACKEND_IMPORT_MODULES, LOCAL_INSTALL_BACKENDS, normalize_backend, COHERE_MODEL_CHOICES, COHERE_MODELS
 
 try:
-    from ..backend_installer import VENV_DIR, PYWHISPERCPP_MODELS_DIR
+    from ..backend_installer import VENV_DIR
 except ImportError:
-    from backend_installer import VENV_DIR, PYWHISPERCPP_MODELS_DIR
+    from backend_installer import VENV_DIR
 
 try:
     from ..output_control import (
@@ -40,12 +45,9 @@ except ImportError:
         log_info, log_success, log_warning, log_error, run_command
     )
 
-from ._shared import (HYPRWHSPR_ROOT, USER_HOME, _check_mise_active,
-                      _create_mise_free_environment)
-from .maintenance import validate_command
+from ._shared import HYPRWHSPR_ROOT, USER_HOME, _check_mise_active
 from .noctalia import _noctalia_detected, noctalia_command
-from .systemd import (systemd_command, systemd_restart,
-                      _is_service_running_via_systemd)
+from .setup_finish import Remaining, ensure_model, start_service, validate, report, shortcut_label
 from .waybar import waybar_command
 
 
@@ -71,19 +73,13 @@ def _prepare_qwen_model(backend: str, explicit_model: str | None) -> bool:
         return False
     return True
 
-def _auto_download_model(model: str = 'base'):
-    """Auto-download Whisper model without prompts
+def _hypr_config_dir() -> Path:
+    return Path(os.environ.get('XDG_CONFIG_HOME', USER_HOME / '.config')) / 'hypr'
 
-    Args:
-        model: Model name to download (default: 'base')
-    """
-    from backend_installer import download_pywhispercpp_model
 
-    log_info(f"Downloading {model} Whisper model...")
-    if download_pywhispercpp_model(model):
-        log_success("Model downloaded")
-    else:
-        log_warning(f"Model download failed - can download later with: hyprwhspr model download {model}")
+def _hyprland_uses_lua() -> bool:
+    # Hyprland loads hyprland.lua instead of any .conf file.
+    return (_hypr_config_dir() / 'hyprland.lua').exists()
 
 
 def _edit_hyprland_bindings() -> bool:
@@ -93,13 +89,22 @@ def _edit_hyprland_bindings() -> bool:
     Returns:
         True if bindings were added successfully, False otherwise
     """
-    hypr_config_dir = Path(os.environ.get('XDG_CONFIG_HOME', USER_HOME / '.config')) / 'hypr'
-    tray_command = shlex.quote(str(Path(HYPRWHSPR_ROOT) / 'config/hyprland/hyprwhspr-tray.sh'))
+    hypr_config_dir = _hypr_config_dir()
+    tray_command = stable_tray_command(HYPRWHSPR_ROOT)
+    if tray_command is None:
+        return False
+    if _hyprland_uses_lua():
+        # An appended bindd would never load. Text matches cannot establish that Lua
+        # code runs or registers a binding, so always show the manual step.
+        lua_command = f'{tray_command} record'.replace('\\', '\\\\').replace('"', '\\"')
+        log_warning(f"Lua config detected: {hypr_config_dir / 'hyprland.lua'}")
+        log_warning("The shortcut stays off until this line is in your Lua config (skip if already there), then: hyprctl reload")
+        print(f'  hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("{lua_command}"), {{ description = "Speech-to-text" }})')
+        return False
     if os.environ.get('HYPRWHSPR_GENERATION'):
         from managed_install import Installation
         from managed_integrations import stable_hyprland_content
         data = Installation().data
-        tray_command = shlex.quote(str(data / 'launcher')) + ' --managed-tray'
     bindings_file = hypr_config_dir / 'bindings.conf'
     hyprland_conf = hypr_config_dir / 'hyprland.conf'
     
@@ -153,7 +158,7 @@ def _edit_hyprland_bindings() -> bool:
                         if command == expected:
                             bindings_exist = True
                         elif command and command[-1] == 'record' and (
-                                'hyprwhspr-tray.sh' in match.group(1) or '--managed-tray' in match.group(1)):
+                                'hyprwhspr-tray' in match.group(1) or '--managed-tray' in match.group(1)):
                             # Only a competing *record* binding conflicts. Other tray
                             # actions (restart, status) legitimately coexist.
                             stale = True
@@ -290,28 +295,16 @@ def _verify_config_created() -> bool:
         return False
 
 
-def _verify_service_running() -> bool:
-    """
-    Verify that systemd service is actually running.
-    
-    Returns:
-        True if service is active, False otherwise
-    """
-    return _is_service_running_via_systemd()
-
-
-def _verify_model_downloaded(model_name: str = 'base') -> bool:
-    """
-    Verify that model file exists and is readable.
-    
-    Args:
-        model_name: Model name (default: 'base')
-        
-    Returns:
-        True if model file exists, False otherwise
-    """
-    model_file = PYWHISPERCPP_MODELS_DIR / f'ggml-{model_name}.bin'
-    return model_file.exists() and model_file.is_file()
+def _shortcut_lacks_keyboard_access(config) -> bool:
+    """The evdev hotkey needs the input group active in this session."""
+    if config.get_setting('external_bindings', False):
+        return False
+    import grp
+    try:
+        gid = grp.getgrnam('input').gr_gid
+    except KeyError:
+        return False
+    return gid not in os.getgroups() and gid != os.getegid()
 
 
 def omarchy_command(args=None):
@@ -319,9 +312,9 @@ def omarchy_command(args=None):
     Automated setup
 
     This command:
-    1. Auto-detects GPU hardware (NVIDIA/AMD/Intel/CPU) or uses specified backend
-    2. Installs Whisper to match: faster-whisper on NVIDIA or CPU, whisper.cpp
-       with Vulkan on AMD/Intel
+    1. Uses Cohere Transcribe or the specified backend
+    2. Installs Cohere Transcribe: Nano by default, full 2.0 on NVIDIA with
+       at least 6 GB total VRAM
     3. Configures defaults (auto recording mode unless you chose another,
        bar integration for detected shells); other existing settings are kept
     4. Sets up and starts systemd service
@@ -331,14 +324,14 @@ def omarchy_command(args=None):
 
     Args:
         args: Optional argparse namespace with:
-            - backend: 'faster-whisper', 'nvidia', 'vulkan', 'cpu', 'onnx-asr',
-              'parakeet-cpp' or 'qwen3-asr' (default: auto-detect)
-            - model: Model name to download (default: 'large-v3-turbo' for
-              faster-whisper on NVIDIA, else 'base' for whisper, auto for onnx-asr)
+            - backend: 'cohere-transcribe', 'faster-whisper', 'nvidia', 'vulkan', 'cpu', 'onnx-asr',
+              'parakeet-cpp' or 'qwen3-asr' (default: cohere-transcribe)
+            - model: Model name to download (default: auto for Cohere and onnx-asr,
+              large-v3-turbo for faster-whisper on NVIDIA, base for other Whisper)
             - no_waybar: Skip bar integration (Waybar/Noctalia)
             - no_mic_osd: Disable mic-osd visualization
             - no_systemd: Skip systemd service setup
-            - hypr_bindings: Enable Hyprland compositor bindings
+            - hypr_bindings: Enable compositor bindings (Hyprland, niri, Sway, GNOME)
             - python_path: Path to Python executable for venv creation
 
     Note: Hyprland compositor bindings are NOT configured by default.
@@ -346,7 +339,7 @@ def omarchy_command(args=None):
     or use --hypr-bindings flag.
     """
     # Import functions we need
-    from backend_installer import detect_gpu_type, install_backend
+    from backend_installer import detect_gpu_type, install_backend, choose_cohere_model
     from config_manager import ConfigManager
 
     # Extract CLI options with defaults for backwards compatibility
@@ -365,32 +358,29 @@ def omarchy_command(args=None):
 
     # 2. Check and handle MISE
     mise_active, mise_details = _check_mise_active()
-    mise_free_env = None
     if mise_active:
         log_warning("MISE detected - using explicit interpreter paths without changing manager configuration")
         log_warning(f"Details:\n    {mise_details}")
-        mise_free_env = _create_mise_free_environment()
-        # Note: install_backend() already handles MISE warnings
 
-    # 3. Determine backend (explicit or auto-detect). Matches the interactive
-    # Whisper entry: faster-whisper covers NVIDIA and CPU; whisper.cpp only
-    # earns its place on AMD/Intel through Vulkan.
+    # 3. Cohere is the default; explicit backend choices remain available.
     gpu_type = None
-    if explicit_backend:
-        backend = explicit_backend
-        log_info(f"Using specified backend: {backend.upper()}")
-    else:
-        log_info("Detecting hardware...")
-        gpu_type = detect_gpu_type()  # Returns 'nvidia', 'vulkan', or 'cpu'
+    backend = explicit_backend or 'cohere-transcribe'
+    if not explicit_backend and explicit_model and explicit_model not in COHERE_MODEL_CHOICES:
+        # A Whisper model without --backend keeps the pre-Cohere hardware pick.
+        gpu_type = detect_gpu_type()
         backend = 'vulkan' if gpu_type == 'vulkan' else 'faster-whisper'
-
-        gpu_descriptions = {
-            'nvidia': 'NVIDIA GPU with CUDA acceleration',
-            'vulkan': 'GPU with Vulkan acceleration (AMD/Intel/other)',
-            'cpu': 'CPU-only (no GPU detected)'
-        }
-
-        log_success(f"Detected: {gpu_descriptions[gpu_type]}")
+        log_info(f"{explicit_model} is not a Cohere model; using {backend}")
+    cohere_model = None
+    if backend == 'cohere-transcribe':
+        settings = ConfigManager().get_all_settings()
+        kept = (settings.get('cohere_transcribe_model')
+                if normalize_backend(settings.get('transcription_backend')) == 'cohere-transcribe' else None)
+        cohere_model = explicit_model or kept or 'auto'
+        if cohere_model not in COHERE_MODEL_CHOICES:
+            log_error(f"Unknown Cohere model: {cohere_model}. Choose: {', '.join(COHERE_MODEL_CHOICES)}")
+            return False
+        picked, reason = choose_cohere_model(ConfigManager(), cohere_model)
+        log_info(f"Cohere {COHERE_MODELS[picked][2]}" + (f" · {reason}" if reason else ""))
 
     log_info(f"Installing: {backend.upper()} backend")
 
@@ -422,7 +412,8 @@ def omarchy_command(args=None):
     print("Backend Installation")
     print("="*60)
 
-    if not install_backend(backend, force_rebuild=False, custom_python=python_path):
+    install_options = {'cohere_model': cohere_model} if cohere_model else {}
+    if not install_backend(backend, force_rebuild=False, custom_python=python_path, **install_options):
         log_error("Backend installation failed")
         return False
     
@@ -448,6 +439,9 @@ def omarchy_command(args=None):
     if backend == 'onnx-asr':
         apply_selection(config, onnx_selection)
         log_info(f"Configured onnx-asr with model: {onnx_selection[0]}")
+    elif backend == 'cohere-transcribe':
+        config.set_setting('transcription_backend', 'cohere-transcribe')
+        config.set_setting('cohere_transcribe_model', cohere_model)
     elif backend == 'parakeet-cpp':
         config.set_setting('transcription_backend', 'parakeet-cpp')
     elif backend == 'faster-whisper':
@@ -481,11 +475,17 @@ def omarchy_command(args=None):
     if skip_mic_osd:
         config.set_setting('mic_osd_enabled', False)
 
-    # Configure Hyprland bindings if requested
+    # Configure compositor bindings if requested. Hyprland keeps its historical
+    # behaviour (the flag alone enables them); elsewhere the binding must land.
+    bound_here = False
     if enable_hypr_bindings:
-        config.set_setting('use_hypr_bindings', True)
-        config.set_setting('grab_keys', False)
-        log_info("Hyprland compositor bindings enabled")
+        from .bindings import detect_compositor, setup_compositor_binding
+        compositor = None if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') else detect_compositor()
+        if compositor is None or setup_compositor_binding(compositor):
+            config.set_setting('external_bindings', True)
+            config.set_setting('grab_keys', False)
+            bound_here = True
+            log_info("Compositor bindings enabled")
 
     if not config.save_config():
         log_error('Could not save configuration; retry setup. Downloaded files are retained.')
@@ -497,23 +497,12 @@ def omarchy_command(args=None):
         log_error("Config verification failed - configuration may be incomplete")
         return False
 
-    # 6. Download model (for local whisper backends only)
-    # onnx-asr models download automatically on first use
-    if backend in ['cpu', 'nvidia', 'vulkan']:
-        model_to_download = explicit_model or 'base'
-        _auto_download_model(model_to_download)
-        # 6.5. Verify model download
-        if not _verify_installation_step("Model download", lambda: _verify_model_downloaded(model_to_download)):
-            log_warning("Model download verification failed - model may not be available")
-            log_warning(f"You can download it later with: hyprwhspr model download {model_to_download}")
-    elif backend == 'faster-whisper':
-        from .models import download_faster_whisper_model
-        if not download_faster_whisper_model(fw_model):
-            log_warning(f"You can download it later with: hyprwhspr model download {fw_model}")
-    elif backend == 'onnx-asr':
-        log_info("onnx-asr model downloaded during setup")
-    elif backend == 'qwen3-asr':
-        log_info("Qwen3-ASR runtime and model downloaded during setup")
+    remaining = Remaining()
+
+    # 6. Ensure the configured model is ready before starting the service.
+    model = fw_model if backend == 'faster-whisper' else (
+        whisper_model if backend in ('cpu', 'nvidia', 'vulkan') else None)
+    model_ready = ensure_model(backend, cohere_model or model, remaining)
 
     # 7. Bar integration (whichever supported shells are detected, unless skipped)
     print("\n" + "="*60)
@@ -539,63 +528,23 @@ def omarchy_command(args=None):
     print("\n" + "="*60)
     print("Systemd Service")
     print("="*60)
-
-    if skip_systemd:
-        log_info("Systemd service setup skipped (--no-systemd)")
-    else:
-        systemd_command('install')
-
-        try:
-            # Use MISE-free environment if MISE was detected
-            env = mise_free_env if mise_free_env else None
-            run_command(['systemctl', '--user', 'enable', 'hyprwhspr.service'], check=True, env=env)
-            run_command(['systemctl', '--user', 'start', 'hyprwhspr.service'], check=True, env=env)
-            log_success("Service enabled and started")
-        except Exception as e:
-            log_warning(f"Could not start service: {e}")
-
-        # 8.5. Verify service is running
-        print("\n" + "="*60)
-        print("Verifying Service Status")
-        print("="*60)
-        if not _verify_installation_step("Service running", _verify_service_running):
-            log_warning("Service verification failed - service may not be running")
-            log_warning("Check service status with: systemctl --user status hyprwhspr")
+    start_service(not skip_systemd, model_ready, remaining)
 
     # 9. Validate
-    print("\n" + "="*60)
-    print("Validation")
-    print("="*60)
-    validate_command()
+    validate(remaining)
 
-    # 10. Restart service for clean initialization (only if systemd was set up)
-    if not skip_systemd:
-        print("\n" + "="*60)
-        print("Service Restart")
-        print("="*60)
-        log_info("Restarting service to ensure clean initialization...")
-
-        # Check if service is actually running before restarting
-        if _is_service_running_via_systemd():
-            systemd_restart()
-            log_success("Service restarted with clean state")
-        else:
-            log_warning("Service not running - skipping restart")
-
-    # 11. Completion
-    print("\n" + "="*60)
-    print("Setup Complete!")
-    print("="*60)
-    print("\nAutomated setup completed successfully!")
-    print("\nNext steps:")
-    print("  1. Log out and back in (for group permissions)")
-    print("  2. Press Super+Alt+D to start dictating")
+    # 10. Completion
+    if not report(remaining, service_requested=not skip_systemd,
+                  shortcut=shortcut_label(config, bound_here)):
+        return False
     if config.get_setting('recording_mode') == 'auto':
-        print("  3. Tap (<400ms) to toggle, hold (>=400ms) for push-to-talk")
+        print("Tap (<400ms) to toggle, hold (>=400ms) for push-to-talk.")
     else:
-        print(f"  3. Recording mode kept as '{config.get_setting('recording_mode')}'")
+        print(f"Recording mode kept as '{config.get_setting('recording_mode')}'.")
+    if _shortcut_lacks_keyboard_access(config):
+        print("\nThe shortcut cannot read your keyboard yet. Run: hyprwhspr setup")
+        print("Or bind 'hyprwhspr record toggle' in your compositor.")
     print("\nFor help: hyprwhspr --help")
-
     return True
 
 
@@ -603,7 +552,7 @@ def _setup_hyprland_bindings() -> bool:
     if not os.environ.get('HYPRWHSPR_GENERATION'):
         return _edit_hyprland_bindings()
     from managed_integrations import edit_files
-    base = Path(os.environ.get('XDG_CONFIG_HOME', USER_HOME / '.config')) / 'hypr'
+    base = _hypr_config_dir()
     paths = [base / 'bindings.conf', base / 'hyprland.conf']
     with edit_files(paths, paths) as proceed:
         return _edit_hyprland_bindings() if proceed else False

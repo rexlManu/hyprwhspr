@@ -13,27 +13,32 @@ except ImportError:
     from output_control import (log_info, log_success, log_warning, log_error,
                                 log_debug, run_command)
 
+try:
+    from ..installation import is_nix_install, nix_profile_command
+except ImportError:
+    from installation import is_nix_install, nix_profile_command
+
 from ._shared import (HYPRWHSPR_ROOT, SERVICE_NAME, RESUME_SERVICE_NAME,
                       YDOTOOL_UNIT, _YDOTOOL_MARKERS, USER_SYSTEMD_DIR,
-                      _validate_hyprwhspr_root)
+                      USER_CONFIG_DIR, _validate_hyprwhspr_root)
+
+AUTOSTART_NAME = 'hyprwhspr.desktop'
+AUTOSTART_MARKER = 'X-hyprwhspr-managed=true'
 
 
 # ==================== Systemd Commands ====================
 
 def systemd_command(action: str):
     """Handle systemd subcommands"""
-    if action == 'install':
-        setup_systemd('install')
-    elif action == 'enable':
-        setup_systemd('enable')
-    elif action == 'disable':
-        setup_systemd('disable')
-    elif action == 'status':
+    if action in ('install', 'enable', 'disable'):
+        return setup_systemd(action)
+    if action == 'status':
         systemd_status()
-    elif action == 'restart':
-        systemd_restart()
-    else:
-        log_error(f"Unknown systemd action: {action}")
+        return True
+    if action == 'restart':
+        return systemd_restart()
+    log_error(f"Unknown systemd action: {action}")
+    return False
 
 
 def _migrate_remove_managed_ydotool_unit():
@@ -69,6 +74,102 @@ def _is_hyprwhspr_managed_ydotool_unit(target: Path) -> bool:
     except OSError:
         return False
     return any(marker in text for marker in _YDOTOOL_MARKERS)
+
+
+def _nix_service_content(template: str):
+    """Render the unit for a Nix profile launcher, or None when none is on PATH.
+
+    The profile path survives updates; the store path it resolves to does not.
+    The launcher wrapper sets HYPRWHSPR_ROOT itself.
+    """
+    launcher = nix_profile_command('hyprwhspr', HYPRWHSPR_ROOT)
+    if not launcher:
+        log_error('This hyprwhspr is not on PATH through a Nix profile. Install it with nix profile install, then retry.')
+        return None
+    # The ':' prefix disables argv environment expansion. Doubling '$' would
+    # alter the executable filename, which systemd resolves separately from argv.
+    escaped = (launcher.replace('\\', '\\\\')
+               .replace('"', '\\"').replace('%', '%%')
+               .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
+    quoted = f'"{escaped}"'
+    lines = []
+    for line in template.splitlines(keepends=True):
+        if line.startswith('ExecStart='):
+            line = f'ExecStart=:{quoted}\n'
+        elif line.startswith('Environment=HYPRWHSPR_ROOT='):
+            continue
+        lines.append(line)
+    return ''.join(lines)
+
+
+def x11_autostart_path() -> Path:
+    # USER_CONFIG_DIR is $XDG_CONFIG_HOME/hyprwhspr; tests patch it.
+    return USER_CONFIG_DIR.parent / 'autostart' / AUTOSTART_NAME
+
+
+def _graphical_session_active() -> bool:
+    try:
+        result = subprocess.run(
+            ['systemctl', '--user', 'is-active', 'graphical-session.target'],
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.strip() == 'active'
+
+
+def install_x11_autostart() -> bool:
+    """Start the user service from the X11 desktop session.
+
+    XFCE and other X11 desktops never activate graphical-session.target, so a
+    unit enabled only for that target does not start at login. The autostart
+    entry runs inside the graphical session, where DISPLAY and XAUTHORITY are
+    already present, and imports them into the systemd user manager.
+    """
+    if os.environ.get('XDG_SESSION_TYPE', '').lower() != 'x11':
+        return False
+    if _graphical_session_active():
+        return False
+    path = x11_autostart_path()
+    content = (
+        '[Desktop Entry]\n'
+        'Type=Application\n'
+        'Name=hyprwhspr\n'
+        'Comment=Start the hyprwhspr dictation service with the desktop session\n'
+        'Exec=sh -c "systemctl --user import-environment DISPLAY XAUTHORITY '
+        'XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION '
+        'DBUS_SESSION_BUS_ADDRESS; systemctl --user start hyprwhspr.service"\n'
+        'Terminal=false\n'
+        'NoDisplay=true\n'
+        'X-GNOME-Autostart-enabled=true\n'
+        f'{AUTOSTART_MARKER}\n'
+    )
+    try:
+        if path.exists() and AUTOSTART_MARKER not in path.read_text(encoding='utf-8'):
+            log_info(f'Leaving existing autostart entry untouched: {path}')
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f'.{path.name}.tmp')
+        temporary.write_text(content, encoding='utf-8')
+        os.replace(temporary, path)
+    except (OSError, UnicodeError) as exc:
+        log_warning(f'Could not write the X11 autostart entry: {exc}')
+        return False
+    log_success(f'Added X11 session autostart: {path}')
+    return True
+
+
+def remove_x11_autostart() -> bool:
+    """Delete the autostart entry this installation wrote, and nothing else."""
+    path = x11_autostart_path()
+    try:
+        if not path.is_file() or AUTOSTART_MARKER not in path.read_text(encoding='utf-8'):
+            return False
+        path.unlink()
+    except (OSError, UnicodeError) as exc:
+        log_warning(f'Could not remove the X11 autostart entry: {exc}')
+        return False
+    log_success(f'Removed X11 session autostart: {path}')
+    return True
 
 
 def setup_systemd(mode: str = 'install'):
@@ -109,6 +210,12 @@ def setup_systemd(mode: str = 'install'):
                 from managed_install import Installation, write_owned, service_content as render_unit
                 service_content = render_unit(HYPRWHSPR_ROOT, Installation().data / 'launcher')
                 write_owned(service_dest, service_content)
+            elif is_nix_install():
+                service_content = _nix_service_content(service_content)
+                if service_content is None:
+                    return False
+                with open(service_dest, 'w', encoding='utf-8') as f:
+                    f.write(service_content)
             else:
                 service_content = service_content.replace('/usr/lib/hyprwhspr', HYPRWHSPR_ROOT)
                 with open(service_dest, 'w', encoding='utf-8') as f:
@@ -128,14 +235,14 @@ def setup_systemd(mode: str = 'install'):
     _migrate_remove_managed_ydotool_unit()
 
     # Import the compositor environment visible to this setup process into the
-    # systemd user manager. Niri's focused-window IPC needs NIRI_SOCKET; Hyprland
-    # detection needs HYPRLAND_INSTANCE_SIGNATURE; wtype/wl-clipboard need the
+    # systemd user manager. Sway focus IPC needs SWAYSOCK, Niri needs
+    # NIRI_SOCKET; Hyprland needs HYPRLAND_INSTANCE_SIGNATURE; wtype/wl-clipboard need the
     # graphical-session environment used by Wayland and X11 integrations.
     run_command([
         'systemctl', '--user', 'import-environment',
         'WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'XDG_SESSION_TYPE',
         'XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'DESKTOP_SESSION',
-        'HYPRLAND_INSTANCE_SIGNATURE', 'NIRI_SOCKET',
+        'HYPRLAND_INSTANCE_SIGNATURE', 'NIRI_SOCKET', 'SWAYSOCK',
     ], check=False)
 
     # Reload systemd daemon
@@ -169,10 +276,12 @@ def setup_systemd(mode: str = 'install'):
             systemd_restart()
         else:
             log_success("Systemd user services enabled and started")
+        install_x11_autostart()
     elif mode == 'disable':
         run_command(['systemctl', '--user', 'disable', '--now', SERVICE_NAME], check=False)
         # Disable suspend/resume service if it exists
         log_success("Systemd user service disabled")
+        remove_x11_autostart()
     
     return True
 
@@ -250,7 +359,12 @@ def systemd_restart():
     """Restart systemd service"""
     log_info("Restarting service...")
     try:
-        run_command(['systemctl', '--user', 'restart', SERVICE_NAME], check=False)
+        result = run_command(['systemctl', '--user', 'restart', SERVICE_NAME], check=False)
+        if result.returncode != 0:
+            log_error(f"Failed to restart service (exit {result.returncode})")
+            return False
         log_success("Service restarted")
+        return True
     except subprocess.CalledProcessError as e:
         log_error(f"Failed to restart service: {e}")
+        return False

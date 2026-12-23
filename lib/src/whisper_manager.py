@@ -5,10 +5,14 @@ state (config, ready flag, model lock, last-use time) and dispatches to the
 configured backend instance.
 """
 
-import sys
 import threading
 import time
 from typing import Optional, Callable
+
+try:
+    from .installation import require_supported_backend
+except ImportError:
+    from installation import require_supported_backend
 
 try:
     from .service_log import log
@@ -28,9 +32,9 @@ except ImportError:
     from config_manager import ConfigManager
 
 try:
-    from .backend_utils import normalize_backend
+    from .backend_utils import normalize_backend, redact_url, release_memory
 except ImportError:
-    from backend_utils import normalize_backend
+    from backend_utils import normalize_backend, redact_url, release_memory
 
 try:
     from .backend_installer import PYWHISPERCPP_MODELS_DIR
@@ -60,6 +64,9 @@ class WhisperManager:
         # Realtime partial-preview callback; owned by the manager (not the
         # realtime backend) so it survives backend re-creation on resume
         self._realtime_partial_callback = None
+        # Structured live-text listener (committed, tail) for live typing
+        self._realtime_live_listener = None
+        self._realtime_connection_listener = None
 
         # Thread safety for model operations
         # Serializes local model use and backend replacement.  An RLock keeps
@@ -83,6 +90,11 @@ class WhisperManager:
 
         # Active TranscriptionBackend instance, created by initialize()
         self._backend = None
+
+    @property
+    def model_load_error(self):
+        """Actionable model-file failure, cleared when the backend loads again."""
+        return getattr(self._backend, 'model_load_error', None)
 
     def initialize(self) -> bool:
         """Initialize the configured transcription backend (single-flight)."""
@@ -114,6 +126,7 @@ class WhisperManager:
             self.temp_dir = self.config.get_temp_directory()
 
             backend = self._current_backend_name()
+            require_supported_backend(backend)
 
             # pywhispercpp hardware variants (cpu/nvidia/vulkan) and unknown
             # names fall back to the default pywhispercpp backend
@@ -167,6 +180,30 @@ class WhisperManager:
         backend = self._backend
         return backend is not None and backend.streams_audio and not backend.is_loaded
 
+    def set_realtime_live_listener(self, listener) -> None:
+        """Set the listener for structured live text (committed, tail)."""
+        self._realtime_live_listener = listener
+        backend = self._backend
+        if backend is not None and backend.streams_audio:
+            backend.apply_live_listener(listener)
+
+    def set_realtime_connection_listener(self, listener) -> None:
+        """Set the listener for a dropped connection's reconnect progress."""
+        self._realtime_connection_listener = listener
+        backend = self._backend
+        if backend is not None and backend.streams_audio:
+            backend.apply_connection_listener(listener)
+
+    def realtime_live_typing_supported(self) -> bool:
+        """The active realtime model's live text is append-only."""
+        backend = self._active_realtime_backend()
+        return bool(backend is not None and backend.live_typing_supported)
+
+    def realtime_busy(self) -> bool:
+        """True while a one-stream-per-recording client still finishes the last recording."""
+        backend = self._active_realtime_backend()
+        return bool(backend is not None and backend.is_busy)
+
     def set_realtime_partial_callback(self, callback: Optional[Callable[[str], None]]) -> None:
         """Set callback for realtime partial transcript previews."""
         self._realtime_partial_callback = callback
@@ -196,7 +233,7 @@ class WhisperManager:
         return backend_cls.is_local if backend_cls is not None else True
 
     def update_realtime_language(self, language: Optional[str]) -> None:
-        """Apply a language override to a connected realtime client (no-op otherwise)."""
+        """Apply a language override to a connected realtime client; None restores the config (no-op otherwise)."""
         backend = self._active_realtime_backend()
         if backend:
             backend.update_language(language)
@@ -225,19 +262,45 @@ class WhisperManager:
         Returns:
             True if the backend is healthy (or needed no action), False otherwise
         """
-        backend = self._backend
-        if backend is None or not backend.reinit_on_resume:
+        # A deliberate unload outlives suspend: reinitializing would load the
+        # model again while recording stays refused.
+        if self._model_manually_unloaded:
             return True
 
-        if only_if_idle:
-            if not (backend.is_local and backend.is_loaded):
-                return True
-            idle = time.monotonic() - self._last_use_time
-            if not (idle > 1800 and self._last_use_time > 0):
-                return True
-            log(f"[RECOVERY] Reinitializing {self._current_backend_name()} model after audio recovery (suspend/resume detected)")
+        # A load already in flight builds fresh state; don't start a second.
+        with self._init_cond:
+            if self._init_in_progress:
+                while self._init_in_progress:
+                    self._init_cond.wait()
+                return self._last_init_result
 
-        return backend.reinitialize()
+        def needs_reinit():
+            if self._model_manually_unloaded:
+                return None
+            backend = self._backend
+            if backend is None or not backend.reinit_on_resume:
+                return None
+            if only_if_idle:
+                if not (backend.is_local and backend.is_loaded):
+                    return None
+                idle = time.monotonic() - self._last_use_time
+                if not (idle > 1800 and self._last_use_time > 0):
+                    return None
+            return backend
+
+        # Nothing to do: answer without queueing behind a transcription
+        if needs_reinit() is None:
+            return True
+
+        # Transcriptions, unloads and loads hold this lock: never swap the
+        # model under one, and look again at the state they leave behind
+        with self._model_lock:
+            backend = needs_reinit()
+            if backend is None:
+                return True
+            if only_if_idle:
+                log(f"[RECOVERY] Reinitializing {self._current_backend_name()} model after audio recovery (suspend/resume detected)")
+            return backend.reinitialize()
 
     def is_ready(self) -> bool:
         """Check if whisper is ready for transcription"""
@@ -402,15 +465,7 @@ class WhisperManager:
                 if self._backend is not None:
                     self._backend.unload()
 
-                # Trigger Python GC so C++ destructors and ONNX sessions release immediately
-                import gc
-                gc.collect()
-
-                # Free cached CUDA allocations only if a backend already loaded
-                # torch; importing it here would add ~0.5 GB to an unload.
-                torch = sys.modules.get('torch')
-                if torch is not None and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if release_memory():
                     log("[MODEL] CUDA cache cleared")
 
                 self.ready = False
@@ -507,7 +562,10 @@ class WhisperManager:
         backend = self._current_backend_name()
 
         if backend == 'rest-api':
-            endpoint_url = self.config.get_setting('rest_endpoint_url', 'not configured')
+            endpoint_url = redact_url(self.config.get_setting('rest_endpoint_url')) or 'not configured'
+            fallbacks = self.config.get_setting('rest_fallback_endpoint_urls', [])
+            if isinstance(fallbacks, list) and fallbacks:
+                return f"REST API ({endpoint_url}, +{len(fallbacks)} fallback{'s' if len(fallbacks) > 1 else ''})"
             return f"REST API ({endpoint_url})"
         if backend not in BACKENDS:
             # pywhispercpp hardware variants (cpu/nvidia/vulkan)

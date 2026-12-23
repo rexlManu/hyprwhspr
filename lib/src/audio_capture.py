@@ -30,6 +30,10 @@ np = require_package('numpy')
 # Ceiling on buffered recording audio, so a runaway callback (e.g. an
 # orphaned stream busy-looping on a dead device, #209) can't grow unbounded.
 _MAX_BUFFER_SECONDS = 3600
+_TEARDOWN_DEADLINE_SECONDS = 30.0
+# Callbacks arrive every ~23ms; this long without one mid-recording means the
+# stream stalled (e.g. a shared HDA card suspended with its idle output, #282).
+_CALLBACK_STALL_SECONDS = 2.0
 
 
 @contextmanager
@@ -103,9 +107,11 @@ class AudioCapture:
         self.stream_opened = False
         self.stream_open_error = None
 
-        # Invoked when a wedged stream survives even a PortAudio reset;
+        # Invoked when teardown exceeds its deadline; False defers while busy.
         # the app layer decides what to do (e.g. exit for a systemd restart)
         self.on_unrecoverable_stream = None
+        self._pending_teardowns = {}  # Thread -> escalation deadline; protected by self.lock
+        self._reported_teardowns = set()
 
         # Recovery state tracking
         self.recovery_in_progress = False
@@ -258,15 +264,7 @@ class AudioCapture:
             
             # Get device information
             try:
-                # Extract input device ID (sd.default.device is tuple (input, output) or None)
-                if sd.default.device is None:
-                    current_device_id = None
-                elif isinstance(sd.default.device, (tuple, list)):
-                    current_device_id = sd.default.device[0]
-                else:
-                    # Legacy: single integer
-                    current_device_id = sd.default.device
-                
+                current_device_id = self._current_sd_default_input()
                 if current_device_id is not None:
                     device_info = sd.query_devices(device=current_device_id, kind='input')
                     if device_info['max_input_channels'] > 0:
@@ -306,23 +304,24 @@ class AudioCapture:
         )
 
     def _current_sd_default_input(self):
-        """Return sounddevice's current default input device id."""
-        if sd.default.device is None:
-            return None
-        if isinstance(sd.default.device, (tuple, list)):
-            return sd.default.device[0]
-        return sd.default.device
+        """Return the pinned default input device id, or None when unpinned."""
+        device = sd.default.device
+        if device is None or isinstance(device, (int, str)):
+            return device
+        # sounddevice's _InputOutputPair is neither tuple nor list, and indexing
+        # an unpinned slot reads through to PortAudio's default; read the pin.
+        pair = getattr(device, '_pair', None)
+        return pair[0] if pair is not None else device[0]
 
     def _set_sd_default_input(self, device_id):
         """Set sounddevice's default input device without touching output."""
-        if sd.default.device is None:
+        device = sd.default.device
+        if device is None or isinstance(device, (int, str)):
             sd.default.device = (device_id, None)
-        elif isinstance(sd.default.device, tuple):
-            sd.default.device = (device_id, sd.default.device[1])
-        elif isinstance(sd.default.device, list):
-            sd.default.device[0] = device_id
-        else:
-            sd.default.device = (device_id, None)
+        elif isinstance(device, tuple):
+            sd.default.device = (device_id, device[1])
+        else:  # list or sounddevice's _InputOutputPair
+            device[0] = device_id
 
     def _clear_sd_default_input(self):
         """Let PortAudio resolve the current default input at stream-open time."""
@@ -532,12 +531,13 @@ class AudioCapture:
             )
             stream.start()
             with self._keepalive_lock:
-                if self._keepalive_stream is None:
+                ours = self._keepalive_stream is None
+                if ours:
                     self._keepalive_stream = stream
-                else:
-                    # Another thread started one while we were creating ours; discard ours
-                    stream.stop()
-                    stream.close()
+            if not ours:
+                # Another thread started one while we were creating ours; discard ours
+                discard, stream = stream, None
+                self._teardown_stream_with_timeout(discard, "keepalive")
         except Exception as e:
             if stream is not None:
                 try:
@@ -559,21 +559,23 @@ class AudioCapture:
             stream = self._keepalive_stream
             self._keepalive_stream = None
         if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+            # Serialized and timeout-protected like any stream (#282)
+            self._teardown_stream_with_timeout(stream, "keepalive")
 
     def _set_system_default_device(self):
         """Set system default device when no specific device is configured"""
         try:
-            # Ensure we have a valid default input device
-            # sd.default.device is tuple (input, output) or None
-            if sd.default.device is None or (isinstance(sd.default.device, (tuple, list)) and sd.default.device[0] is None):
-                # Find first available input device
-                devices = sd.query_devices()
-                for i, device in enumerate(devices):
+            if self._current_sd_default_input() is None:
+                # Pin PortAudio's own default input (usually the sound server),
+                # never the first device: that is often an exclusive raw hw: mic
+                try:
+                    default_input = sd.query_devices(kind='input')
+                    if default_input['max_input_channels'] > 0:
+                        self._set_sd_default_input(default_input['index'])
+                        return
+                except Exception:
+                    pass  # No PortAudio default; fall back to the first input
+                for i, device in enumerate(sd.query_devices()):
                     if device['max_input_channels'] > 0:
                         self._set_sd_default_input(i)
                         break
@@ -1056,6 +1058,11 @@ class AudioCapture:
         if self.is_recording:
             return True
 
+        if self._has_pending_teardowns():
+            self.check_pending_teardowns()
+            log("[RECOVERY] Stream teardown still pending; recording refused")
+            return False
+
         # If a recovery is in progress, wait briefly for cleanup to complete
         recovery_waited = False
         if getattr(self, "recovery_in_progress", False):
@@ -1082,7 +1089,7 @@ class AudioCapture:
         # after a stream fails, which cannot happen while we refuse to open one).
         # Placed after the is_recording return and the recovery/cleanup wait: for a
         # configured device this re-enters PortAudio via `_initialize_sounddevice`,
-        # which must not race a recovery's `_reset_portaudio_state()` (#209) or open
+        # which must not race a recovery's device re-init (#209) or open
         # a keepalive stream alongside a live recording.
         if self._input_selection_error is not None:
             self._retry_input_selection()
@@ -1114,6 +1121,9 @@ class AudioCapture:
                 self._cleanup_stream()
             except Exception:
                 pass  # Ignore cleanup errors
+
+        if self._has_pending_teardowns():
+            return False
         
         try:
             # Clear previous audio data
@@ -1171,9 +1181,8 @@ class AudioCapture:
 
             # Check if thread actually exited
             if self.record_thread.is_alive():
-                # Only warn if this is a normal stop (not during recovery)
-                # During recovery, it's expected that the thread may not exit cleanly when device is dead
-                if not (hasattr(self, 'recovery_in_progress') and self.recovery_in_progress):
+                # Recovery and pending native teardown already report their stalls.
+                if not self.recovery_in_progress and not self._has_pending_teardowns():
                     log("[WARN] Recording thread did not exit cleanly after 3 seconds")
 
         # Thread's finally block handles cleanup - verify it completed
@@ -1288,7 +1297,39 @@ class AudioCapture:
         # Just call start_recording - it handles everything
         return self.start_recording(streaming_callback=streaming_callback)
 
-    def _teardown_stream_with_timeout(self, stream, context: str, abort: bool = False):
+    def _has_pending_teardowns(self):
+        with self.lock:
+            return bool(self._pending_teardowns)
+
+    def expire_pending_teardowns(self):
+        """Treat every pending teardown as wedged: its server is gone (#209)."""
+        now = time.monotonic()
+        with self.lock:
+            for thread in self._pending_teardowns:
+                self._pending_teardowns[thread] = min(self._pending_teardowns[thread], now)
+
+    def check_pending_teardowns(self):
+        """Report expired teardowns once; a busy app returns False to defer."""
+        if self.on_unrecoverable_stream is None:
+            return
+        now = time.monotonic()
+        with self.lock:
+            expired = {thread for thread, deadline in self._pending_teardowns.items()
+                       if now >= deadline
+                       and thread not in self._reported_teardowns}
+            if not expired:
+                return
+            self._reported_teardowns.update(expired)
+        handled = False
+        try:
+            handled = self.on_unrecoverable_stream() is not False
+        finally:
+            if not handled:
+                with self.lock:
+                    self._reported_teardowns.difference_update(expired)
+
+    def _teardown_stream_with_timeout(self, stream, context: str, abort: bool = False, wait: bool = True,
+                                      deadline: float = _TEARDOWN_DEADLINE_SECONDS):
         """Stop and close a stream with timeout protection.
 
         PortAudio stop()/close() can block forever if the device vanished
@@ -1297,52 +1338,64 @@ class AudioCapture:
         that may be wedged: abort() discards pending buffers instead of
         waiting for them to drain.
 
-        Returns None on success, or the still-blocked close thread when the
-        stream is wedged at the C level (caller may escalate to
-        _reset_portaudio_state and re-check the thread).
+        Halt then close on one thread: closing mid-halt segfaults (#282).
+
+        Returns None on success, or the still-blocked teardown thread when the
+        stream is still blocked. Deadline checks handle escalation separately.
+        With wait=False, register and start teardown without waiting for it.
+        deadline: seconds until a still-pending teardown counts as wedged.
         """
         halt_name = 'abort' if abort else 'stop'
+        halted = threading.Event()
 
-        def halt_stream():
+        def teardown():
             try:
-                if abort:
-                    stream.abort()
-                else:
-                    stream.stop()
-            except Exception:
-                pass
+                try:
+                    if abort:
+                        stream.abort()
+                    else:
+                        stream.stop()
+                except Exception:
+                    pass
+                halted.set()
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            finally:
+                with self.lock:
+                    self._pending_teardowns.pop(threading.current_thread(), None)
+                    self._reported_teardowns.discard(threading.current_thread())
 
-        def close_stream():
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-        halt_thread = threading.Thread(target=halt_stream, daemon=True)
-        halt_thread.start()
-        halt_thread.join(timeout=1.0)
-        if halt_thread.is_alive():
+        teardown_thread = threading.Thread(target=teardown, daemon=True)
+        with self.lock:
+            self._pending_teardowns[teardown_thread] = time.monotonic() + deadline
+        try:
+            teardown_thread.start()
+        except Exception:
+            with self.lock:
+                self._pending_teardowns.pop(teardown_thread, None)
+            raise
+        if not wait:
+            return teardown_thread
+        if not halted.wait(timeout=1.0):
             log(f"[RECOVERY] Warning: stream.{halt_name}() timed out in {context}")
 
-        close_thread = threading.Thread(target=close_stream, daemon=True)
-        close_thread.start()
-        close_thread.join(timeout=1.0)
-        if close_thread.is_alive():
-            log(f"[RECOVERY] Warning: stream.close() timed out in {context}")
-            return close_thread
+        teardown_thread.join(timeout=1.0)
+        if teardown_thread.is_alive():
+            if halted.is_set():
+                log(f"[RECOVERY] Warning: stream.close() timed out in {context}")
+            else:
+                log(f"[RECOVERY] Warning: stream.{halt_name}() still blocked, close deferred in {context}")
+            return teardown_thread
         return None
 
     def _teardown_stream_async(self, stream, context: str):
         """Tear down a possibly-wedged stream without blocking the caller.
 
-        Worst case a stuck stream costs a parked daemon thread, not a live
-        orphan capture (#209).
+        The pending teardown blocks new streams until it finishes.
         """
-        threading.Thread(
-            target=self._teardown_stream_with_timeout,
-            args=(stream, context, True),
-            daemon=True,
-        ).start()
+        self._teardown_stream_with_timeout(stream, context, abort=True, wait=False)
 
     def _record_audio(self, stop_event):
         """Internal method to record audio in a separate thread"""
@@ -1462,10 +1515,14 @@ class AudioCapture:
                             stream = stream_box[0] if not published or self.stream is stream_box[0] else None
                             if self.stream is stream_box[0]:
                                 self.stream = None
+                        pending_teardown = None
                         if stream is not None:
-                            self._teardown_stream_with_timeout(stream, 'start retry')
+                            pending_teardown = self._teardown_stream_with_timeout(stream, 'start retry')
                         stream_box[0] = None
                         published = False
+                        if pending_teardown is not None:
+                            pending_teardown.join()
+                            return
                         if stop_event.is_set():
                             return
                         if not refreshed_after_failure and not self._has_configured_audio_device():
@@ -1512,12 +1569,17 @@ class AudioCapture:
                     stream = self.stream
                     self.stream = None
             if stream is not None:
-                self._teardown_stream_with_timeout(stream, "thread cleanup")
+                pending_teardown = self._teardown_stream_with_timeout(stream, "thread cleanup")
+                if pending_teardown is not None:
+                    # stop_recording returns the audio after its bounded join.
+                    # Keep cleanup ownership here until native teardown finishes.
+                    pending_teardown.join()
             stop_event.set()
             if self._record_stop_event is stop_event and not self.recovery_in_progress:
                 # Publish completion only after all worker-owned cleanup finishes.
-                self._stop_keepalive()
-                self._start_keepalive()
+                if not self._has_pending_teardowns():
+                    self._stop_keepalive()
+                    self._start_keepalive()
                 self._cleanup_complete.set()
 
     def start_monitoring(self, level_callback: Optional[Callable[[float], None]] = None):
@@ -1591,6 +1653,19 @@ class AudioCapture:
     def get_audio_level(self) -> float:
         """Get the current audio level (0.0 to 1.0)"""
         return min(1.0, self.current_level * 10)  # Scale for better visualization
+
+    def callback_stalled(self) -> bool:
+        """True when a recording stream that was delivering audio has gone quiet (#282).
+
+        A stream that never delivered is start verification's problem, and
+        CLOCK_MONOTONIC stands still across system suspend.
+        """
+        with self.lock:
+            last = self.last_callback_monotonic
+            recording = self.is_recording
+        if not recording or last == 0.0 or self.recovery_in_progress:
+            return False
+        return time.monotonic() - last > _CALLBACK_STALL_SECONDS
 
     def get_viz_frame(self, num_buckets: int = 32):
         """Reduce the latest captured chunk to (display_level, bucket_rms_list)
@@ -1677,23 +1752,6 @@ class AudioCapture:
 
         return False
     
-    def _reset_portaudio_state(self):
-        """
-        Reset PortAudio library state as last resort when threads are stuck.
-        This should only be called when a thread is truly stuck and cannot be recovered.
-        """
-        try:
-            log("[RECOVERY] Resetting PortAudio state...")
-            # Terminate and reinitialize PortAudio to clear stuck state
-            # This is a last resort - it will affect all PortAudio operations
-            sd._terminate()
-            time.sleep(0.1)  # Brief pause
-            sd._initialize()
-            log("[RECOVERY] PortAudio state reset complete")
-        except Exception as e:
-            log(f"[RECOVERY] ERROR: Failed to reset PortAudio state: {e}")
-            # Continue anyway - recovery will attempt to proceed
-    
     def recover_audio_capture(self, reason: str, streaming_callback: Optional[Callable[[np.ndarray], None]] = None) -> bool:
         """
         Recover audio capture by tearing down and rebuilding the stream.
@@ -1710,6 +1768,11 @@ class AudioCapture:
         Returns:
             True if recovery successful, False otherwise
         """
+        if self._has_pending_teardowns():
+            self.check_pending_teardowns()
+            log("[RECOVERY] Stream teardown still pending; recovery deferred")
+            return False
+
         # Check if recovery is already in progress (serialization)
         with self.recovery_lock:
             if self.recovery_in_progress:
@@ -1756,18 +1819,14 @@ class AudioCapture:
                 stream = self.stream
                 self.stream = None
             if stream is not None:
-                wedged_close = self._teardown_stream_with_timeout(stream, "recovery teardown", abort=True)
+                # Server already gone: a stuck abort is a wedge, not a slow stop (#209)
+                wedged_close = self._teardown_stream_with_timeout(
+                    stream, "recovery teardown", abort=True, deadline=0.0)
                 if wedged_close is not None:
-                    # Wedged at the C level: its callback thread busy-loops and
-                    # spams stderr until PortAudio itself is reset
-                    self._reset_portaudio_state()
                     wedged_close.join(timeout=2.0)
                     if wedged_close.is_alive():
-                        # Even Pa_Terminate couldn't reclaim it; the native
-                        # thread burns a core until the process exits (#209)
-                        log("[RECOVERY] ERROR: stream unrecoverable after PortAudio reset")
-                        if self.on_unrecoverable_stream is not None:
-                            self.on_unrecoverable_stream()
+                        self.check_pending_teardowns()
+                        return False
 
             # Join record thread with timeout and verify cleanup completion
             if self.record_thread and self.record_thread.is_alive():
@@ -1782,12 +1841,12 @@ class AudioCapture:
                         self.record_thread.join(timeout=5.0)
 
                         if self.record_thread.is_alive():
-                            # Still stuck after 10s - reset PortAudio and abandon thread
-                            log("[RECOVERY] Thread stuck after 10s - abandoning and resetting PortAudio")
-                            self._reset_portaudio_state()
-                            self.record_thread.join(timeout=1.0)
-                            if self.record_thread.is_alive():
-                                self.record_thread = None  # Abandon zombie thread
+                            # Abandon it; it tears down only its own stream (#209)
+                            log("[RECOVERY] Thread stuck after 10s - abandoning")
+                            self.record_thread = None
+
+            if self._has_pending_teardowns():
+                return False
 
             # Abort check after teardown
             if self._abort_recovery.is_set():
@@ -1859,8 +1918,8 @@ class AudioCapture:
         except Exception as e:
             log(f"Error querying devices: {e}")
     
-    def save_audio_to_wav(self, audio_data: np.ndarray, filename: str):
-        """Save audio data to a WAV file"""
+    def save_audio_to_wav(self, audio_data: np.ndarray, filename: str) -> bool:
+        """Save audio to WAV; return whether writing and closing succeeded."""
         try:
             # Convert float32 to int16 for WAV format
             if audio_data.dtype == np.float32:
@@ -1876,9 +1935,11 @@ class AudioCapture:
                 wav_file.writeframes(audio_int16.tobytes())
                 
             log(f"Audio saved to {filename}")
+            return True
             
         except Exception as e:
             log(f"ERROR: Failed to save audio: {e}")
+            return False
     
     def __del__(self):
         """Cleanup when object is destroyed"""

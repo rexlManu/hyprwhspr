@@ -1,12 +1,14 @@
 """
 Realtime WebSocket transcription backend.
 
-Streams audio to a provider WebSocket (OpenAI, Gemini Live, ElevenLabs)
-during capture via the streaming callback; transcribe() then commits the
-buffered audio and waits for the final transcript.
+Streams audio to a provider WebSocket during capture via the streaming
+callback; transcribe() then commits the buffered audio and waits for the
+final transcript. The wire protocol comes from realtime_protocols.
 """
 
+import threading
 import time
+from collections import deque
 from typing import Callable, Optional
 
 try:
@@ -22,25 +24,89 @@ except ImportError:
 np = require_package('numpy')
 
 try:
-    from ..backend_utils import normalize_backend
+    from ..backend_utils import is_valid_websocket_url, normalize_backend
     from ..credential_manager import get_credential
-    from ..openai_realtime_models import (
-        is_continuous,
-        is_transcription_only,
-        uses_language_context,
-    )
-    from ..provider_registry import get_provider
+    from ..openai_realtime_models import uses_language_context
+    from ..provider_registry import get_provider, get_realtime_capabilities
+    from ..realtime_protocols import live_text_mode, live_typing_conflict, load_client_class, resolve_protocol
 except ImportError:
-    from backend_utils import normalize_backend
+    from backend_utils import is_valid_websocket_url, normalize_backend
     from credential_manager import get_credential
-    from openai_realtime_models import (
-        is_continuous,
-        is_transcription_only,
-        uses_language_context,
-    )
-    from provider_registry import get_provider
+    from openai_realtime_models import uses_language_context
+    from provider_registry import get_provider, get_realtime_capabilities
+    from realtime_protocols import live_text_mode, live_typing_conflict, load_client_class, resolve_protocol
 
 from .base import TranscriptionBackend
+
+
+class _ReconnectingStream:
+    """Holds capture while the client reconnects, then flushes it in order; capped like the client queue."""
+
+    def __init__(self, client, open_session: Callable[[], bool]):
+        self._client = client
+        self._lock = threading.Lock()
+        self._state = 'connecting'
+        self._held = deque()
+        self._held_seconds = 0.0
+        self._dropped = 0
+        self.settled = threading.Event()
+        self.set_input_sample_rate = client.set_input_sample_rate
+        threading.Thread(target=self._connect, args=(open_session,), daemon=True).start()
+
+    @property
+    def live(self) -> bool:
+        return self._state == 'live'
+
+    def __call__(self, audio_chunk):
+        with self._lock:
+            if self._state == 'connecting':
+                self._hold_locked(audio_chunk)
+                return
+            if self._state != 'live':
+                return
+        self._send(audio_chunk)
+
+    def discard(self) -> None:
+        with self._lock:
+            self._state = 'discarded'
+            self._held.clear()
+
+    def _hold_locked(self, audio_chunk) -> None:
+        rate = float(self._client.input_sample_rate)
+        limit = self._client.max_buffer_seconds
+        duration = len(audio_chunk) / rate
+        while self._held and self._held_seconds + duration > limit:
+            self._held_seconds -= len(self._held.popleft()) / rate
+            self._dropped += 1
+        if self._held_seconds + duration > limit:
+            self._dropped += 1
+            return
+        self._held.append(audio_chunk)
+        self._held_seconds += duration
+
+    def _send(self, audio_chunk) -> None:
+        try:
+            self._client.append_audio(audio_chunk)
+        except Exception as e:
+            log(f'{self._client.LOG_TAG} Streaming error: {e}')
+
+    def _connect(self, open_session) -> None:
+        try:
+            opened = open_session()
+        except Exception as e:
+            log(f'[REALTIME] Reconnect failed: {e}')
+            opened = False
+        with self._lock:
+            if self._state == 'connecting':
+                self._state = 'live' if opened else 'failed'
+                if opened:
+                    # Under the lock: the capture thread waits, so order holds
+                    for audio_chunk in self._held:
+                        self._send(audio_chunk)
+                    log(f'[REALTIME] Sent {self._held_seconds:.2f}s captured during reconnect'
+                        + (f' ({self._dropped} oldest chunks dropped)' if self._dropped else ''))
+            self._held.clear()
+        self.settled.set()
 
 
 class RealtimeWsBackend(TranscriptionBackend):
@@ -53,12 +119,16 @@ class RealtimeWsBackend(TranscriptionBackend):
 
     # Don't rebuild a torn-down client on every keypress while an endpoint is down.
     REBUILD_COOLDOWN_SECS = 5.0
+    # Longer than a reconnect can run: the in-flight wait plus two connect timeouts
+    RECONNECT_SETTLE_SECS = 30.0
 
     def __init__(self, manager):
         super().__init__(manager)
         # Realtime WebSocket client
         self._realtime_client = None
         self._realtime_streaming_callback = None
+        # The last recording that started while its client reconnected
+        self._reconnecting_stream = None
         # Connection parameters used for reconnect-on-demand.
         # (Stored in-memory only; do not log API keys.)
         self._realtime_connect_params = None
@@ -66,6 +136,10 @@ class RealtimeWsBackend(TranscriptionBackend):
         # 'connecting' | 'cooldown' | 'failed' | None
         self._last_connect_failure = None
         self._last_rebuild_attempt = None
+        # realtime_transcription_languages, normalized; GPT Transcribe/Live only
+        self._language_hints = None
+        # A per-recording override is live on the client until restored
+        self._language_overridden = False
 
     @property
     def _realtime_partial_callback(self):
@@ -83,16 +157,40 @@ class RealtimeWsBackend(TranscriptionBackend):
 
         active_model = model_id or getattr(self._realtime_client, 'model', None)
         if uses_language_context(active_model):
+            language = (language or '').strip().lower() or None
             self._realtime_client.update_transcription_config(
                 language,
-                self.resolve_whisper_prompt(language)[0],
+                self.resolve_whisper_prompt(self._prompt_language(language))[0],
             )
         else:
             self._realtime_client.update_language(language)
 
+    def _prompt_language(self, language: Optional[str]) -> Optional[str]:
+        """Language to pick a prompt for: hints without English never get the English default."""
+        hints = self._language_hints
+        if language or not hints or 'en' in hints:
+            return language
+        return hints[0]
+
+    @staticmethod
+    def _normalize_language_hints(value) -> Optional[list]:
+        """Clean realtime_transcription_languages, dropping only the entries that are invalid."""
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            log(f'[REALTIME] Invalid realtime_transcription_languages {value!r}; ignoring language hints')
+            return None
+        hints = []
+        for entry in value:
+            code = entry.strip().lower() if isinstance(entry, str) else ''
+            if not code:
+                log(f'[REALTIME] Ignoring invalid realtime_transcription_languages entry {entry!r}')
+            elif code not in hints:
+                hints.append(code)
+        return hints or None
+
     def initialize(self) -> bool:
         """Configure the Realtime WebSocket backend and connect the client"""
-        # Validate WebSocket configuration
         provider_id = self.config.get_setting('websocket_provider')
         model_id = self.config.get_setting('websocket_model')
 
@@ -104,229 +202,153 @@ class RealtimeWsBackend(TranscriptionBackend):
             log('ERROR: Realtime WebSocket backend selected but websocket_model not configured')
             return False
 
-        # Get API key from credential manager
+        try:
+            protocol = resolve_protocol(provider_id, self.config.get_setting('websocket_protocol'))
+        except ValueError as e:
+            log(f'ERROR: {e}')
+            return False
+
+        # Custom endpoints may be self-hosted and keyless; known providers need a key
         api_key = get_credential(provider_id)
-        if not api_key:
+        if not api_key and provider_id != 'custom':
             log(f'ERROR: Provider {provider_id} configured but API key not found in credential store')
             return False
 
-        # Select appropriate client based on provider
-        if provider_id == 'google':
-            # Use Gemini Live API client
-            try:
-                from ..gemini_realtime_client import GeminiRealtimeClient
-            except ImportError:
-                from gemini_realtime_client import GeminiRealtimeClient
+        realtime_mode = self.config.get_setting('realtime_mode', 'transcribe')
+        if realtime_mode not in protocol.modes:
+            log(f'[REALTIME] {protocol.id} supports realtime_mode {"/".join(protocol.modes)}; '
+                f'using transcribe instead of {realtime_mode!r}')
+            realtime_mode = 'transcribe'
+        if (
+            realtime_mode != 'transcribe'
+            and get_realtime_capabilities(provider_id, model_id).get('transcription_only')
+        ):
+            log(f'ERROR: {model_id} is supported only with realtime_mode="transcribe"')
+            return False
 
-            realtime_mode = self.config.get_setting('realtime_mode', 'transcribe')
-            self._realtime_client = GeminiRealtimeClient(mode=realtime_mode)
+        if (
+            protocol.per_recording_session
+            and self.config.get_setting('recording_mode', 'toggle') in ('continuous', 'long_form')
+        ):
+            log(f'ERROR: {protocol.id} streams one recording at a time; use toggle, push_to_talk or auto')
+            return False
 
-            # Get WebSocket URL
-            websocket_url = self.config.get_setting('websocket_url')
-            if not websocket_url:
-                provider = get_provider(provider_id)
-                if provider and 'websocket_endpoint' in provider:
-                    websocket_url = provider['websocket_endpoint']
-                else:
-                    websocket_url = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
+        client = load_client_class(protocol)(mode=realtime_mode)
+        client.configure(self._client_setting_reader(provider_id))
 
-            # Build instructions
-            language = self.config.get_setting('language', None)
-            instructions_parts = []
-            whisper_prompt, _ = self.resolve_whisper_prompt(language)
-            if whisper_prompt:
-                instructions_parts.append(whisper_prompt)
-
-            if language:
-                instructions_parts.append(f"Transcribe in {language} language.")
-
-            instructions = ' '.join(instructions_parts) if instructions_parts else None
-
-            # Set language
-            self._realtime_client.language = language
-
-            # Set buffer max seconds
-            buffer_max = self.config.get_setting('realtime_buffer_max_seconds', 5)
-            self._realtime_client.set_max_buffer_seconds(buffer_max)
-
-            # Connect (API key goes in URL query param, handled by client)
-            self._realtime_connect_params = {
-                'websocket_url': websocket_url,
-                'api_key': api_key,
-                'model_id': model_id,
-                'instructions': instructions,
-            }
-            if not self._realtime_client.connect(websocket_url, api_key, model_id, instructions):
-                log('ERROR: Failed to connect to Gemini Live API')
-                try:
-                    self._realtime_client.close()
-                except Exception:
-                    pass
-                self._realtime_client = None
+        websocket_url = self.config.get_setting('websocket_url')
+        if websocket_url and not is_valid_websocket_url(websocket_url):
+            log(f'ERROR: websocket_url must be a ws:// or wss:// URL with a host: {websocket_url!r}')
+            return False
+        if not websocket_url:
+            if provider_id == 'custom':
+                log('ERROR: Custom realtime backend requires websocket_url to be configured')
                 return False
-
-            def _send_direct(audio_chunk: np.ndarray):
-                """Send audio directly to Gemini; client resamples if needed."""
-                try:
-                    self._realtime_client.append_audio(audio_chunk)
-                except Exception as e:
-                    log(f'[GEMINI] Streaming error: {e}')
-
-            _send_direct.set_input_sample_rate = self._realtime_client.set_input_sample_rate
-            self._realtime_streaming_callback = _send_direct
-
-        elif provider_id == 'elevenlabs':
-            # Use ElevenLabs-specific client (Scribe v2 Realtime)
-            try:
-                from ..elevenlabs_realtime_client import ElevenLabsRealtimeClient
-            except ImportError:
-                from elevenlabs_realtime_client import ElevenLabsRealtimeClient
-
-            self._realtime_client = ElevenLabsRealtimeClient()
-
-            # Get WebSocket URL
-            websocket_url = self.config.get_setting('websocket_url')
-            if not websocket_url:
-                provider = get_provider(provider_id)
-                if provider and 'websocket_endpoint' in provider:
-                    websocket_url = provider['websocket_endpoint']
-                else:
-                    websocket_url = 'wss://api.elevenlabs.io/v1/speech-to-text/realtime'
-
-            # Set language (used at connection time via query params)
-            language = self.config.get_setting('language', None)
-            self._realtime_client.language = language
-
-            # Set buffer max seconds
-            buffer_max = self.config.get_setting('realtime_buffer_max_seconds', 5)
-            self._realtime_client.set_max_buffer_seconds(buffer_max)
-
-            # Connect (ElevenLabs doesn't use instructions)
-            self._realtime_connect_params = {
-                'websocket_url': websocket_url,
-                'api_key': api_key,
-                'model_id': model_id,
-                'instructions': None,
-            }
-            if not self._realtime_client.connect(websocket_url, api_key, model_id, None):
-                log('ERROR: Failed to connect to ElevenLabs Realtime WebSocket')
-                try:
-                    self._realtime_client.close()
-                except Exception:
-                    pass
-                self._realtime_client = None
-                return False
-
-            def _send_direct(audio_chunk: np.ndarray):
-                """Send audio directly to ElevenLabs; client resamples if needed."""
-                try:
-                    self._realtime_client.append_audio(audio_chunk)
-                except Exception as e:
-                    log(f'[ELEVENLABS] Streaming error: {e}')
-
-            _send_direct.set_input_sample_rate = self._realtime_client.set_input_sample_rate
-            self._realtime_streaming_callback = _send_direct
-
-        else:
-            # Use OpenAI-compatible client (default)
-            try:
-                from ..realtime_client import RealtimeClient
-            except ImportError:
-                from realtime_client import RealtimeClient
-
-            # Initialize RealtimeClient with mode
-            realtime_mode = self.config.get_setting('realtime_mode', 'transcribe')
-            if (
-                provider_id == 'openai'
-                and is_transcription_only(model_id)
-                and realtime_mode != 'transcribe'
-            ):
-                log(f'ERROR: {model_id} is supported only with realtime_mode="transcribe"')
-                return False
-            self._realtime_client = RealtimeClient(mode=realtime_mode)
-            self._realtime_client.transcription_session_type = self.config.get_setting(
-                'realtime_transcription_session_type', 'transcription'
-            )
-
-            # Get WebSocket URL
-            websocket_url = self.config.get_setting('websocket_url')
-            if not websocket_url:
-                # For custom providers, websocket_url must be explicitly set
-                if provider_id == 'custom':
-                    log('ERROR: Custom realtime backend requires websocket_url to be configured')
+            if protocol.derives_url:
+                # Derived transcribe URLs carry ?intent=transcription, which a realtime session contradicts
+                if (
+                    realtime_mode == 'transcribe'
+                    and getattr(client, 'transcription_session_type', None) == 'realtime'
+                ):
+                    log('ERROR: realtime_transcription_session_type "realtime" requires websocket_url')
                     return False
-
-                # For known providers, derive from provider registry
                 try:
                     websocket_url = self._get_websocket_url(provider_id, model_id, realtime_mode)
                 except Exception as e:
                     log(f'ERROR: Failed to derive WebSocket URL: {e}')
                     return False
-
-            # Build instructions from whisper_prompt and language
-            language = self.config.get_setting('language', None)
-            instructions_parts = []
-            whisper_prompt, _ = self.resolve_whisper_prompt(language)
-            if whisper_prompt:
-                instructions_parts.append(whisper_prompt)
-
-            if language:
-                instructions_parts.append(f"Transcribe in {language} language.")
-
-            instructions = ' '.join(instructions_parts) if instructions_parts else None
-
-            # Set language and any model-specific transcription context.
-            self._update_client_language(language, model_id=model_id)
-
-            delay = self.config.get_setting('realtime_transcription_delay', 'low')
-            self._realtime_client.set_transcription_delay(delay)
-            if hasattr(self._realtime_client, 'set_conversation_history'):
-                history = self.config.get_setting('realtime_conversation_history', 'session')
-                self._realtime_client.set_conversation_history(history)
-            if self._is_partial_preview_enabled(provider_id, model_id, realtime_mode):
-                self._realtime_client.set_partial_transcript_callback(self._realtime_partial_callback)
             else:
-                self._realtime_client.set_partial_transcript_callback(None)
-                self._clear_realtime_partial_preview()
+                websocket_url = (get_provider(provider_id) or {}).get('websocket_endpoint')
+                if not websocket_url:
+                    log(f'ERROR: Provider {provider_id} has no websocket_endpoint')
+                    return False
 
-            # Set buffer max seconds
-            buffer_max = self.config.get_setting('realtime_buffer_max_seconds', 5)
-            self._realtime_client.set_max_buffer_seconds(buffer_max)
+        language = self.config.get_setting('language', None)
+        instructions = self._build_instructions(language) if protocol.uses_instructions else None
 
-            # Connect
-            self._realtime_connect_params = {
-                'websocket_url': websocket_url,
-                'api_key': api_key,
-                'model_id': model_id,
-                'instructions': instructions,
-            }
-            if not self._realtime_client.connect(websocket_url, api_key, model_id, instructions):
-                log('ERROR: Failed to connect to Realtime WebSocket')
-                # Clean up failed client
-                try:
-                    self._realtime_client.close()
-                except Exception:
-                    pass
-                self._realtime_client = None
-                return False
+        self._language_hints = self._normalize_language_hints(
+            self.config.get_setting('realtime_transcription_languages', None))
+        self._language_overridden = False
+        set_hints = getattr(client, 'set_transcription_languages', None)
+        if self._language_hints:
+            if set_hints and uses_language_context(getattr(client, 'model', None) or model_id) \
+                    and getattr(client, 'session_format', 'nested') != 'flat':
+                set_hints(self._language_hints)
+                if language:
+                    log(f'[REALTIME] language={language!r} set; realtime_transcription_languages '
+                        'applies only when language is unset')
+            else:
+                log(f'[REALTIME] {model_id} takes no language hints; ignoring realtime_transcription_languages')
 
-            def _send_direct(audio_chunk: np.ndarray):
-                """Send audio to realtime client; client handles resampling/queueing."""
-                try:
-                    self._realtime_client.append_audio(audio_chunk)
-                except Exception as e:
-                    log(f'[REALTIME] Streaming error: {e}')
+        self._realtime_client = client
+        try:
+            self._update_client_language(language, model_id=model_id)
+        except ValueError as e:
+            log(f'ERROR: {e}')
+            self._realtime_client = None
+            return False
+        client.set_max_buffer_seconds(self.config.get_setting('realtime_buffer_max_seconds', 5))
+        self.apply_partial_callback(self._realtime_partial_callback)
+        self.apply_live_listener(getattr(self._manager, '_realtime_live_listener', None))
+        self.apply_connection_listener(getattr(self._manager, '_realtime_connection_listener', None))
+        if self.config.get_setting('realtime_live_typing', False):
+            conflict = live_typing_conflict(self.config.get_setting)
+            if conflict:
+                log(f'[REALTIME] Live typing off: {conflict}; text pastes at stop')
 
-            _send_direct.set_input_sample_rate = self._realtime_client.set_input_sample_rate
-            self._realtime_streaming_callback = _send_direct
+        self._realtime_connect_params = {
+            'websocket_url': websocket_url,
+            'api_key': api_key,
+            'model_id': model_id,
+            'instructions': instructions,
+        }
+        if not client.connect(websocket_url, api_key, model_id, instructions):
+            log(f'ERROR: Failed to connect to realtime WebSocket ({protocol.id})')
+            try:
+                client.close()
+            except Exception:
+                pass
+            self._realtime_client = None
+            return False
+
+        def _send_direct(audio_chunk: np.ndarray):
+            """Queue audio on the client; it resamples and sends off-thread."""
+            try:
+                client.append_audio(audio_chunk)
+            except Exception as e:
+                log(f'{client.LOG_TAG} Streaming error: {e}')
+
+        _send_direct.set_input_sample_rate = client.set_input_sample_rate
+        self._realtime_streaming_callback = _send_direct
 
         log(f'[BACKEND] Using Realtime WebSocket: {websocket_url}')
-        log(f'[REALTIME] Model: {model_id}, Provider: {provider_id}')
+        log(f'[REALTIME] Model: {model_id}, Provider: {provider_id}, Protocol: {protocol.id}')
 
         # Explicitly set to None to avoid confusion with top-level model setting
         self.current_model = None
         self.ready = True
         return True
+
+    # Server-shape options that only make sense for a custom endpoint
+    CUSTOM_ONLY_SETTINGS = ('websocket_sample_rate', 'websocket_session_format')
+
+    def _client_setting_reader(self, provider_id: str):
+        """get_setting for the client; built-in providers never see custom-only options."""
+        def get_setting(key, default=None):
+            if provider_id != 'custom' and key in self.CUSTOM_ONLY_SETTINGS:
+                return default
+            return self.config.get_setting(key, default)
+        return get_setting
+
+    def _build_instructions(self, language: Optional[str]) -> Optional[str]:
+        """Session instructions from the whisper prompt and language."""
+        parts = []
+        whisper_prompt, _ = self.resolve_whisper_prompt(language)
+        if whisper_prompt:
+            parts.append(whisper_prompt)
+        if language:
+            parts.append(f"Transcribe in {language} language.")
+        return ' '.join(parts) if parts else None
 
     def _get_websocket_url(self, provider_id: str, model_id: str, mode: str = 'transcribe') -> str:
         """
@@ -386,8 +408,14 @@ class RealtimeWsBackend(TranscriptionBackend):
         if not self._realtime_client:
             log('[REALTIME] Client not initialized')
             return ""
-        
-        if not self._realtime_client.connected:
+
+        timeout = self.config.get_setting('realtime_timeout', 30)
+        stream = self._reconnecting_stream
+        if stream is not None and not stream.settled.wait(timeout):
+            log('[REALTIME] Still reconnecting at stop; recording not transcribed')
+            return ""
+
+        if not (self._realtime_client.connected or self._realtime_client.commit_after_disconnect):
             log('[REALTIME] Client not connected')
             return ""
         
@@ -402,10 +430,7 @@ class RealtimeWsBackend(TranscriptionBackend):
                 else:
                     log(f'[REALTIME] Provider does not support mid-session language override '
                         f'(requested: {language_override}); change will take effect on next session')
-            
-            # Get timeout from config
-            timeout = self.config.get_setting('realtime_timeout', 30)
-            
+
             # Commit and get text (audio was already streamed via callback)
             transcription = self._realtime_client.commit_and_get_text(timeout=timeout)
             
@@ -428,16 +453,29 @@ class RealtimeWsBackend(TranscriptionBackend):
         if backend != 'realtime-ws':
             return None
 
-        # Recover here — before we start capturing audio — so the first chunks
-        # aren't dropped, whether the socket went idle or the client was torn
-        # down entirely by an earlier failure.
-        if not self._ensure_client():
-            return None
+        callback = self._recording_callback()
+        if callback is not None:
+            self._clear_realtime_partial_preview()
+        return callback
 
-        # Clear server buffer before starting new recording
-        self._realtime_client.clear_audio_buffer()
-        self._clear_realtime_partial_preview()
-        return self._realtime_streaming_callback
+    def _clear_for_recording(self) -> bool:
+        """Clear the server buffer before a new recording."""
+        try:
+            self._realtime_client.clear_audio_buffer()
+        except RuntimeError as e:
+            # A one-stream-per-recording socket can close between the readiness
+            # check and here. Nothing was sent yet, so one fresh attempt is safe.
+            log(f'[REALTIME] {e}; reconnecting before capture')
+            if not self._reconnect_realtime_client():
+                return False
+            try:
+                self._realtime_client.clear_audio_buffer()
+            except RuntimeError:
+                return False
+        return True
+
+    def _open_session(self) -> bool:
+        return self._reconnect_realtime_client() and self._clear_for_recording()
 
     def apply_partial_callback(self, callback: Optional[Callable[[str], None]]) -> None:
         """Apply the partial-preview callback to the active realtime provider."""
@@ -460,6 +498,21 @@ class RealtimeWsBackend(TranscriptionBackend):
         if not enabled:
             self._clear_realtime_partial_preview()
 
+    def apply_live_listener(self, listener) -> None:
+        """Route structured live text (committed, tail) to `listener`."""
+        if self._realtime_client:
+            self._realtime_client.set_live_text_listener(listener)
+
+    def apply_connection_listener(self, listener) -> None:
+        """Route the client's reconnect progress to `listener`."""
+        if self._realtime_client:
+            self._realtime_client.connection_listener = listener
+
+    @property
+    def live_typing_supported(self) -> bool:
+        """Config allows typing live text early (append-only model, whole-dictation consumers off)."""
+        return live_typing_conflict(self.config.get_setting) is None
+
     def _is_partial_preview_enabled(
         self,
         provider_id: str,
@@ -481,11 +534,11 @@ class RealtimeWsBackend(TranscriptionBackend):
                 and self.config.get_setting('mic_osd_pill_transcript_enabled', False)
             )
 
-        # Waveform: only continuously streaming OpenAI models emit live deltas.
-        if provider_id == 'openai':
-            return is_continuous(model_id)
-
-        return False
+        # Waveform: only models whose text streams mid-utterance.
+        return live_text_mode(
+            provider_id, model_id, self.config.get_setting('websocket_live_text'),
+            self.config.get_setting('websocket_protocol'),
+        ) != 'none'
 
     def _clear_realtime_partial_preview(self) -> None:
         if not self._realtime_partial_callback:
@@ -500,20 +553,34 @@ class RealtimeWsBackend(TranscriptionBackend):
         """Why the last recovery attempt failed: 'connecting', 'cooldown', 'failed', or None."""
         return self._last_connect_failure
 
-    def _ensure_client(self) -> bool:
-        """Make the realtime client usable for a new recording.
+    def _recording_callback(self) -> Optional[Callable]:
+        """Callback for a new recording: as is, behind a reconnect, or after a rebuild; None if none can start."""
+        previous = self._reconnecting_stream
+        if previous is not None and not previous.settled.wait(self.RECONNECT_SETTLE_SECS):
+            # A cancelled recording's reconnect still owns the client
+            self._last_connect_failure = 'connecting'
+            return None
+        self._reconnecting_stream = None
 
-        Single recovery entry point for the three states a client can be in:
-        connected, disconnected (idle close), or gone entirely — the last one
-        happens whenever close_realtime_connection() runs on a recording failure
-        or suspend, and nothing outside the resume path rebuilds it.
-        """
-        if self._realtime_client:
-            if self._realtime_client.connected:
-                self._last_connect_failure = None
-                return True
-            return self._reconnect_realtime_client()
+        client = self._realtime_client
+        if client:
+            if client.busy:
+                log('[REALTIME] Previous recording is still awaiting its transcript')
+                self._last_connect_failure = 'processing'
+                return None
+            if not client.connected or client.needs_fresh_session:
+                self._reconnecting_stream = _ReconnectingStream(client, self._open_session)
+                return self._reconnecting_stream
+            self._last_connect_failure = None
+        elif not self._rebuild_client():
+            return None
 
+        if not self._clear_for_recording():
+            return None
+        return self._realtime_streaming_callback
+
+    def _rebuild_client(self) -> bool:
+        """Re-create a client that was torn down, at most once per cooldown."""
         now = time.monotonic()
         last = self._last_rebuild_attempt
         if last is not None and (now - last) < self.REBUILD_COOLDOWN_SECS:
@@ -573,7 +640,8 @@ class RealtimeWsBackend(TranscriptionBackend):
         model_id = params.get('model_id')
         instructions = params.get('instructions')
 
-        if not (websocket_url and api_key and model_id):
+        # api_key may be None: custom endpoints can be keyless
+        if not (websocket_url and model_id):
             log('[REALTIME] Missing connection parameters; cannot reconnect')
             self._last_connect_failure = 'failed'
             return False
@@ -606,15 +674,22 @@ class RealtimeWsBackend(TranscriptionBackend):
 
     def discard_audio(self) -> None:
         """Drop buffered audio client- and server-side; keep the connection alive."""
+        self._discard_reconnecting_stream()
         if self._realtime_client:
             try:
-                self._realtime_client.clear_audio_buffer()
+                self._realtime_client.discard_audio()
                 self._clear_realtime_partial_preview()
             except Exception as e:
                 log(f'[REALTIME] Failed to discard audio: {e}')
 
+    def _discard_reconnecting_stream(self) -> None:
+        stream = self._reconnecting_stream
+        if stream is not None:
+            stream.discard()
+
     def close(self) -> None:
         """Cleanup Realtime WebSocket client"""
+        self._discard_reconnecting_stream()
         if self._realtime_client:
             try:
                 self._realtime_client.close()
@@ -625,8 +700,18 @@ class RealtimeWsBackend(TranscriptionBackend):
                 log(f"[WARN] Failed to cleanup realtime client: {e}")
 
     def update_language(self, language: Optional[str]) -> None:
-        """Apply a language override to a connected client (no-op otherwise)."""
-        self._update_client_language(language)
+        """Apply a per-recording language override; None restores the configured language."""
+        if language is None:
+            if not self._language_overridden:
+                return
+            language = self.config.get_setting('language', None)
+            self._language_overridden = False
+        else:
+            self._language_overridden = True
+        try:
+            self._update_client_language(language)
+        except ValueError as e:
+            log(f'[REALTIME] Language override ignored: {e}')
 
     def reinitialize(self) -> bool:
         """Re-establish the connection after suspend/resume (full re-init)."""
@@ -634,6 +719,11 @@ class RealtimeWsBackend(TranscriptionBackend):
 
     def cleanup(self) -> None:
         self.close()
+
+    @property
+    def is_busy(self) -> bool:
+        """A one-stream-per-recording client is still finishing the last recording."""
+        return bool(self._realtime_client and self._realtime_client.busy)
 
     @property
     def is_loaded(self) -> bool:

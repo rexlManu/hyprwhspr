@@ -4,9 +4,9 @@
 # Example: ./bump-version.sh 1.8.7
 #
 # This script:
-# 1. Creates and pushes git tag in hyprwhspr repo
-# 2. Updates PKGBUILD version and SHA256 in aur-aur repo
-# 3. Updates .SRCINFO
+# 1. Checks the candidate and wheel publication, then creates/pushes its tag
+# 2. Waits for application release and Python dependency validation
+# 3. Updates local AUR metadata for manual review and publication
 
 set -euo pipefail
 
@@ -17,9 +17,40 @@ if [ $# -ne 1 ]; then
 fi
 
 NEW_VERSION="$1"
+if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: Version must be major.minor.patch, without a v prefix"
+    exit 1
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HYPRWHSPR_REPO="$SCRIPT_DIR"
 AUR_REPO="$SCRIPT_DIR/../aur-hyprwhspr"
+
+for tool in git gh python3 curl tar sha256sum; do
+    command -v "$tool" >/dev/null || { echo "Error: Required command missing: $tool" >&2; exit 1; }
+done
+
+# Off Arch, makepkg runs in a container. Check it before anything is tagged.
+MAKEPKG_IMAGE=docker.io/library/archlinux:base-devel
+if ! command -v makepkg >/dev/null; then
+    command -v podman >/dev/null || { echo "Error: Required command missing: makepkg or podman" >&2; exit 1; }
+    podman run --rm --platform linux/amd64 "$MAKEPKG_IMAGE" makepkg --version >/dev/null \
+        || { echo "Error: Could not run makepkg in podman; is its machine started?" >&2; exit 1; }
+fi
+
+# Run makepkg on the recipe in the current directory. The container gets a copy
+# on stdin: no mounts, no credentials.
+run_makepkg() {
+    if command -v makepkg >/dev/null; then
+        makepkg "$@"
+    else
+        COPYFILE_DISABLE=1 tar -cf - PKGBUILD ./*.install | podman run --rm -i --platform linux/amd64 \
+            "$MAKEPKG_IMAGE" bash -euc '
+                useradd -m build
+                cd /home/build
+                runuser -u build -- tar -xf -
+                exec runuser -u build -- makepkg "$@"' makepkg "$@"
+    fi
+}
 
 # Validate we're in the right directory
 if [ ! -f "$HYPRWHSPR_REPO/lib/cli.py" ]; then
@@ -39,6 +70,10 @@ if [ -z "$OLD_VERSION" ]; then
     echo "Error: Could not determine current version from PKGBUILD"
     exit 1
 fi
+if ! grep -q "^sha256sums=('.*')" "$AUR_REPO/PKGBUILD"; then
+    echo "Error: PKGBUILD has no single-line sha256sums to update" >&2
+    exit 1
+fi
 
 echo "=========================================="
 echo "Bumping version from $OLD_VERSION to $NEW_VERSION"
@@ -55,63 +90,65 @@ fi
 
 # Check tracked and untracked release inputs. In particular, do not create a
 # tag that omits a newly-added packaging validator or dependency manifest.
-if [ -n "$(git status --porcelain)" ]; then
-    echo "   ⚠ Warning: You have uncommitted changes"
-    echo "   Consider committing them before creating a release tag"
-    read -p "   Continue anyway? (y/N) " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+WORKTREE_STATUS=$(git status --porcelain)
+if [ -n "$WORKTREE_STATUS" ]; then
+    echo "Error: Commit or set aside application changes before bumping; the worktree must be clean." >&2
+    exit 1
+fi
+
+CANDIDATE_SHA=$(git rev-parse HEAD)
+if git rev-parse --verify "refs/tags/v$NEW_VERSION" >/dev/null 2>&1; then
+    TAG_SHA=$(git rev-parse "refs/tags/v$NEW_VERSION^{commit}")
+    if [ "$TAG_SHA" != "$CANDIDATE_SHA" ]; then
+        echo "Error: v$NEW_VERSION points to $TAG_SHA, not HEAD ($CANDIDATE_SHA). Check out the tagged commit to resume; tags are never moved." >&2
         exit 1
     fi
 fi
+gh auth status --hostname github.com
 
 echo "   Validating release payload and installer syntax..."
-python scripts/validate-package-payload.py "$HYPRWHSPR_REPO"
+python3 scripts/validate-package-payload.py "$HYPRWHSPR_REPO"
 bash -n scripts/install.sh scripts/install-deps.sh
 echo "   ✓ Release payload contracts valid"
+python3 scripts/release-checks.py preflight
 
 # Step 2: Create and push git tag
 echo "2. Creating git tag v$NEW_VERSION..."
-if git rev-parse "v$NEW_VERSION" >/dev/null 2>&1; then
-    echo "   ⚠ Tag v$NEW_VERSION already exists locally"
-    read -p "   Delete and recreate? (y/N) " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        git tag -d "v$NEW_VERSION" || true
-        git push origin ":refs/tags/v$NEW_VERSION" 2>/dev/null || true
-    else
-        echo "   Using existing tag"
-    fi
-fi
-
-if ! git rev-parse "v$NEW_VERSION" >/dev/null 2>&1; then
+if git rev-parse --verify "refs/tags/v$NEW_VERSION" >/dev/null 2>&1; then
+    echo "   Using existing tag v$NEW_VERSION"
+else
     git tag -a "v$NEW_VERSION" -m "Release v$NEW_VERSION"
     echo "   ✓ Tag created locally"
-    
-    echo "3. Pushing tag to origin..."
-    git push origin "v$NEW_VERSION"
-    echo "   ✓ Tag pushed to origin"
-    
-    # Wait a moment for GitHub to process
-    echo "   Waiting for GitHub to process tag..."
-    sleep 3
-else
-    echo "3. Tag already exists, skipping push"
 fi
+
+# Retry a previously failed push too. A conflicting remote tag must fail;
+# published release tags are never deleted or replaced here.
+echo "3. Pushing tag to origin..."
+git push origin "refs/tags/v$NEW_VERSION"
+echo "   ✓ Tag pushed to origin"
+
+echo "   Waiting for release validation on v$NEW_VERSION ($CANDIDATE_SHA)..."
+python3 scripts/release-checks.py wait --tag "v$NEW_VERSION" --commit "$CANDIDATE_SHA"
 
 # Step 4: Get SHA256 from GitHub
 echo "4. Fetching SHA256 from GitHub..."
 MAX_RETRIES=10
 RETRY_COUNT=0
 NEW_SHA256=""
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hyprwhspr-bump.XXXXXX")
+ARCHIVE="$WORK_DIR/archive.tar.gz"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-    NEW_SHA256=$(curl -sL "https://github.com/goodroot/hyprwhspr/archive/refs/tags/v$NEW_VERSION.tar.gz" | sha256sum | awk '{print $1}')
-    
-    if [ -n "$NEW_SHA256" ] && [ "$NEW_SHA256" != "0000000000000000000000000000000000000000000000000000000000000000" ]; then
+    if curl --fail --location --silent --show-error \
+            --connect-timeout 10 --max-time 120 \
+            --output "$ARCHIVE" \
+            "https://github.com/goodroot/hyprwhspr/archive/refs/tags/v$NEW_VERSION.tar.gz" \
+            && tar -tzf "$ARCHIVE" >/dev/null 2>&1; then
+        NEW_SHA256=$(sha256sum "$ARCHIVE" | awk '{print $1}')
         break
     fi
-    
+
     RETRY_COUNT=$((RETRY_COUNT + 1))
     if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
         echo "   Retrying... ($RETRY_COUNT/$MAX_RETRIES)"
@@ -119,7 +156,7 @@ while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
     fi
 done
 
-if [ -z "$NEW_SHA256" ] || [ "$NEW_SHA256" = "0000000000000000000000000000000000000000000000000000000000000000" ]; then
+if [ -z "$NEW_SHA256" ]; then
     echo "   ✗ Error: Could not fetch SHA256 after $MAX_RETRIES attempts"
     echo "   The tag may not be available on GitHub yet. Try again in a moment."
     exit 1
@@ -129,26 +166,33 @@ echo "   ✓ SHA256: $NEW_SHA256"
 
 # Step 5: Update PKGBUILD
 echo "5. Updating PKGBUILD..."
-cd "$AUR_REPO"
+mkdir "$WORK_DIR/recipe" "$WORK_DIR/sources"
+cp "$AUR_REPO/PKGBUILD" "$WORK_DIR/recipe/"
+cp "$AUR_REPO/"*.install "$WORK_DIR/recipe/"
+cd "$WORK_DIR/recipe"
 # These substitutions intentionally touch only release metadata. Dependency
 # policy and package() validation commands in the AUR recipe must be preserved.
-sed -i "s/^pkgver=.*/pkgver=$NEW_VERSION/" PKGBUILD
-sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-sed -i "s/v$OLD_VERSION/v$NEW_VERSION/g" PKGBUILD
+# No sed -i: GNU and BSD disagree on its argument.
+sed -e "s/^pkgver=.*/pkgver=$NEW_VERSION/" \
+    -e "s/^pkgrel=.*/pkgrel=1/" \
+    -e "s/v$OLD_VERSION/v$NEW_VERSION/g" \
+    -e "s/sha256sums=('.*')/sha256sums=('$NEW_SHA256')/" \
+    PKGBUILD > PKGBUILD.new
+mv PKGBUILD.new PKGBUILD
 
-# Update SHA256 in PKGBUILD
-if grep -q "sha256sums=" PKGBUILD; then
-    sed -i "s/sha256sums=('.*')/sha256sums=('$NEW_SHA256')/" PKGBUILD
-else
-    # Add sha256sums line if it doesn't exist
-    sed -i "/^source=.*/a sha256sums=('$NEW_SHA256')" PKGBUILD
+# An empty SRCDEST forces makepkg to fetch the recipe's source independently.
+# Keep candidate metadata private until that fresh download passes validation.
+echo "   Verifying a fresh source download with makepkg..."
+if ! SRCDEST="$WORK_DIR/sources" run_makepkg --verifysource; then
+    echo "Error: Fresh source verification failed; AUR metadata was not changed." >&2
+    exit 1
 fi
-
-echo "   ✓ PKGBUILD updated"
+echo "   ✓ PKGBUILD verified"
 
 # Step 6: Update .SRCINFO
 echo "6. Updating .SRCINFO..."
-makepkg --printsrcinfo > .SRCINFO
+run_makepkg --printsrcinfo > .SRCINFO
+cp PKGBUILD .SRCINFO "$AUR_REPO/"
 echo "   ✓ .SRCINFO updated"
 
 echo ""
@@ -158,6 +202,8 @@ echo "=========================================="
 echo "Old version: $OLD_VERSION"
 echo "New version: $NEW_VERSION"
 echo "SHA256:      $NEW_SHA256"
+echo "Release:     https://github.com/goodroot/hyprwhspr/releases/tag/v$NEW_VERSION"
+echo "Review the draft release and publish it manually after reviewing validation results."
 echo ""
 echo "Next steps:"
 echo "1. Review changes:"

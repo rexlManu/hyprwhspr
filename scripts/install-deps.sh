@@ -27,6 +27,9 @@ NC='\033[0m' # No Color
 
 # Minimum required ydotool version
 MIN_YDOTOOL_VERSION="1.0.0"
+# Debian trixie-backports build; the checksum is the one in Debian's Packages index.
+YDOTOOL_DEB_URL="https://deb.debian.org/debian/pool/main/y/ydotool/ydotool_1.0.4-2~bpo13+1_amd64.deb"
+YDOTOOL_DEB_SHA256="f79b830d4048f9a3ea7549e80a6801bb50576774e3eb3c101cfb2f10cfe258a2"
 
 # Detected distro info
 DISTRO=""
@@ -144,7 +147,7 @@ detect_distro() {
 MIN_PYTHON_MAJOR=3
 MIN_PYTHON_MINOR=11
 MAX_PYTHON_MAJOR=3
-MAX_PYTHON_MINOR=14
+MAX_PYTHON_MINOR=15
 
 # Check Python version compatibility
 check_python_version() {
@@ -215,13 +218,13 @@ check_python_version() {
         echo "  1) Install Python ${MAX_PYTHON_MAJOR}.${MAX_PYTHON_MINOR} or ${MAX_PYTHON_MAJOR}.$((MAX_PYTHON_MINOR-1)) alongside your current Python:"
         case "$PKG_MANAGER" in
             dnf)
-                echo "     sudo dnf install python3.14  # or python3.13"
+                echo "     sudo dnf install python${MAX_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}  # or python${MAX_PYTHON_MAJOR}.$((MAX_PYTHON_MINOR-1))"
                 ;;
             apt)
-                echo "     sudo apt install python3.13  # or use deadsnakes PPA for newer"
+                echo "     sudo apt install python${MAX_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}  # if available for your distro"
                 ;;
             zypper)
-                echo "     sudo zypper install python314  # or python313"
+                echo "     sudo zypper install python${MAX_PYTHON_MAJOR}${MAX_PYTHON_MINOR}  # or python${MAX_PYTHON_MAJOR}$((MAX_PYTHON_MINOR-1))"
                 ;;
         esac
         echo ""
@@ -239,7 +242,7 @@ check_python_version() {
         fi
         echo ""
         log_warning "Continuing with Python $python_version - local backends may not work."
-        log_info "You can specify an alternative Python during setup: hyprwhspr setup --python /path/to/python3.14"
+        log_info "You can specify an alternative Python during setup: hyprwhspr setup --python /path/to/python${MAX_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}"
         echo ""
     else
         log_success "Python version $python_version is compatible"
@@ -317,14 +320,27 @@ check_ydotool_version() {
 install_ydotool_backports() {
     log_info "Installing ydotool from Debian trixie-backports..."
 
+    # The backport is published for amd64 only.
+    local arch
+    arch=$(dpkg --print-architecture 2>/dev/null || echo unknown)
+    if [[ "$arch" != "amd64" ]]; then
+        log_warning "No ydotool 1.0 package for $arch. Build it from source: https://github.com/ReimuNotMoe/ydotool"
+        return 1
+    fi
+
     local tmp_dir
     tmp_dir=$(mktemp -d)
-    local deb_url="http://deb.debian.org/debian/pool/main/y/ydotool/ydotool_1.0.4-2~bpo13+1_amd64.deb"
     local deb_file="$tmp_dir/ydotool.deb"
 
     log_info "Downloading ydotool 1.0.4..."
-    if ! wget -q --show-progress -O "$deb_file" "$deb_url"; then
+    if ! wget -q --show-progress -O "$deb_file" "$YDOTOOL_DEB_URL"; then
         log_error "Failed to download ydotool package"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    # dpkg -i runs the package's scripts as root, so check it first.
+    if ! echo "$YDOTOOL_DEB_SHA256  $deb_file" | sha256sum -c --status; then
+        log_error "ydotool package checksum mismatch; not installing it"
         rm -rf "$tmp_dir"
         return 1
     fi
@@ -392,6 +408,7 @@ install_deps_apt() {
         python3-sounddevice
         python3-pyperclip
         python3-websocket
+        wtype
     )
     local available_packages=()
     local pkg
@@ -451,6 +468,7 @@ install_deps_dnf() {
     local optional_packages=(
         python3-sounddevice
         python3-pyperclip
+        wtype
     )
     local available_packages=()
     local pkg
@@ -494,7 +512,14 @@ install_deps_zypper() {
         ydotool \
         wl-clipboard
 
-    # X11 package availability varies between Leap and Tumbleweed. Install the
+    # wtype is the primary Wayland typing path; ydotool covers it where unpublished.
+    if zypper info -t package wtype &> /dev/null; then
+        sudo zypper install -y wtype
+    else
+        log_warning "wtype is unavailable in enabled repositories; typing falls back to ydotool"
+    fi
+
+    # X11/XWayland package availability varies between Leap and Tumbleweed. Install the
     # native equivalents when published, without adding unsupported repositories.
     local x11_packages=()
     local x11_pkg
@@ -502,14 +527,14 @@ install_deps_zypper() {
         if zypper info -t package "$x11_pkg" &> /dev/null; then
             x11_packages+=("$x11_pkg")
         else
-            log_warning "X11 dependency $x11_pkg is unavailable in enabled repositories"
+            log_warning "X11/XWayland dependency $x11_pkg is unavailable in enabled repositories"
         fi
     done
     if [[ ${#x11_packages[@]} -gt 0 ]]; then
         sudo zypper install -y "${x11_packages[@]}"
     fi
     if [[ ${#x11_packages[@]} -lt 3 ]]; then
-        log_warning "X11 support is incomplete; enable a supported distribution repository or install xclip, xdotool, and xprop manually"
+        log_warning "X11/XWayland support is incomplete; enable a supported distribution repository or install xclip, xdotool, and xprop manually"
     fi
 
     # Optional dbus package naming differs across openSUSE releases
@@ -564,13 +589,13 @@ handle_ydotool_debian() {
         echo ""
 
         if [[ $REPLY == "1" ]]; then
-            install_ydotool_backports
+            install_ydotool_backports || log_warning "ydotool 1.0 was not installed; GNOME typing needs it. Other desktops use wtype."
         else
             log_warning "Skipping ydotool installation."
             log_warning "You must install ydotool 1.0+ manually before using hyprwhspr."
             echo ""
             echo "Manual installation options:"
-            echo "  - Debian backports: wget http://deb.debian.org/debian/pool/main/y/ydotool/ydotool_1.0.4-2~bpo13+1_amd64.deb && sudo dpkg -i ydotool_1.0.4-2~bpo13+1_amd64.deb"
+            echo "  - Debian backports: wget $YDOTOOL_DEB_URL && sudo dpkg -i ydotool_1.0.4-2~bpo13+1_amd64.deb"
             echo "  - Build from source: https://github.com/ReimuNotMoe/ydotool"
         fi
     elif ! check_ydotool_version; then
@@ -589,7 +614,7 @@ handle_ydotool_debian() {
         echo ""
 
         if [[ $REPLY == "1" ]]; then
-            install_ydotool_backports
+            install_ydotool_backports || log_warning "ydotool 1.0 was not installed; GNOME typing needs it. Other desktops use wtype."
         else
             log_warning "Keeping old ydotool version."
             log_warning "hyprwhspr paste injection WILL NOT WORK until you upgrade to ydotool 1.0+"
@@ -604,8 +629,10 @@ handle_ydotool_other() {
     echo "------------------------------------------------------------"
 
     if ! command -v ydotool &> /dev/null; then
-        log_error "ydotool was not installed. Please install it manually."
-        return 1
+        # Not fatal: wtype types on most Wayland compositors without it.
+        log_warning "ydotool is not installed. GNOME needs it for typing."
+        log_info "Install it with: sudo $PKG_MANAGER install ydotool"
+        return 0
     fi
 
     check_ydotool_version || {
@@ -617,6 +644,11 @@ handle_ydotool_other() {
 
 # Main installation flow
 main() {
+    # set -e would otherwise end the script with no word on why. -E carries the
+    # trap into the functions below.
+    set -E
+    trap 'log_error "Dependency installation stopped (line $LINENO, exit $?). See the output above, fix it, then run this again."' ERR
+
     print_header
 
     # Detect distribution
@@ -643,6 +675,7 @@ main() {
     echo ""
     echo -e "${BLUE}Step 1: System Dependencies${NC}"
     echo "------------------------------------------------------------"
+    log_info "Installing packages with sudo; it may ask for your password. This takes a minute."
 
     case "$PKG_MANAGER" in
         apt)
@@ -690,18 +723,15 @@ main() {
         echo ""
         return 0
     fi
-    echo "Next steps:"
+    # The bootstrap installer runs setup itself right after this.
+    if [[ -n "${HYPRWHSPR_BOOTSTRAP:-}" ]]; then
+        return 0
+    fi
+    local root
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    echo "Next: run setup, then press Super+Alt+D to dictate."
     echo ""
-    echo "  1. Clone hyprwhspr (if you haven't already):"
-    echo "     git clone https://github.com/goodroot/hyprwhspr.git ~/hyprwhspr"
-    echo ""
-    echo "  2. Run the setup wizard:"
-    echo "     cd ~/hyprwhspr"
-    echo "     ./bin/hyprwhspr setup"
-    echo ""
-    echo "  3. Log out and back in (for group permissions)"
-    echo ""
-    echo "  4. Press Super+Alt+D to start dictating!"
+    echo "  $root/bin/hyprwhspr setup"
     echo ""
 }
 

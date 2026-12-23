@@ -17,7 +17,7 @@ import base64
 import threading
 import time
 from typing import Optional
-from queue import Queue, Empty
+from queue import Queue
 from collections import deque
 
 try:
@@ -37,11 +37,56 @@ except (ImportError, ModuleNotFoundError) as e:
     print(f"ImportError: {e}", file=sys.stderr)
     sys.exit(1)
 
+def running_text(committed: str, tail: str) -> str:
+    """Committed text plus the live tail, keeping the tail's trailing space.
+
+    The OSD renders partials as they grow; a trailing space marks a finished
+    word, so it survives here while segment joins stay CJK-aware.
+    """
+    head = (committed or '').strip()
+    if not head:
+        return tail or ''
+    if not (tail or '').strip():
+        return head
+    return join_segments([head, tail]) + tail[len(tail.rstrip()):]
+
+
 class RealtimeAudioClientBase:
     """Audio queueing, backpressure and format conversion shared by all realtime clients."""
 
     LOG_TAG = '[REALTIME]'
     IDLE_CLOSE_SECS = 10.0
+
+    # Session lifecycle. Most protocols keep one connection and clear it between
+    # recordings; a protocol that can't (Phonon) reports a used session through
+    # needs_fresh_session, stays busy until its transcript is consumed, and may
+    # finish a commit after the server has closed the socket.
+    commit_after_disconnect = False
+
+    # Each loop reports 'reconnecting', optional 'retrying' after its first
+    # failure, then 'reconnected' or 'failed'. Cancellation has no final event.
+    connection_listener = None
+
+    def _report_connection(self, state):
+        listener = self.connection_listener
+        if listener is None:
+            return
+        try:
+            listener(state)
+        except Exception as e:
+            print(f'[REALTIME] Connection listener failed: {e}', flush=True)
+
+    @property
+    def needs_fresh_session(self) -> bool:
+        return False
+
+    @property
+    def busy(self) -> bool:
+        return False
+
+    def discard_audio(self):
+        """Drop the current recording's audio; the connection stays when it can."""
+        self.clear_audio_buffer()
 
     def __init__(self):
         self.api_key = None
@@ -54,6 +99,12 @@ class RealtimeAudioClientBase:
 
         # Connection state (transport managed by subclass)
         self.connected = False
+
+        # Live text: the OSD gets the whole running transcript as one string;
+        # the listener gets (committed, tail) with the tail unstripped, so it
+        # can tell whether the last word is finished.
+        self.partial_transcript_callback = None
+        self._live_text_listener = None
 
         # Audio streaming
         # IMPORTANT: append_audio() is called from the sounddevice callback thread.
@@ -106,6 +157,39 @@ class RealtimeAudioClientBase:
             return
         if sample_rate > 0:
             self.input_sample_rate = sample_rate
+
+    def set_partial_transcript_callback(self, callback):
+        """Register the OSD preview callback (whole running transcript)."""
+        self.partial_transcript_callback = callback
+
+    def set_live_text_listener(self, listener):
+        """Register listener(committed, tail) for structured live text."""
+        self._live_text_listener = listener
+
+    def _publish_live_text(self, committed: str, tail: str):
+        """Publish the running transcript to both consumers. Call without self.lock."""
+        callback = self.partial_transcript_callback
+        if callback:
+            try:
+                callback(running_text(committed, tail))
+            except Exception as e:
+                self._log(f'Partial transcript callback failed: {e}')
+        listener = self._live_text_listener
+        if listener:
+            try:
+                listener(committed, tail)
+            except Exception as e:
+                self._log(f'Live text listener failed: {e}')
+
+    def configure(self, get_setting):
+        """Read protocol-specific settings before connecting (get_setting(key, default))."""
+        rate = get_setting('websocket_sample_rate', None)
+        if rate is None:
+            return
+        if isinstance(rate, int) and not isinstance(rate, bool) and 8000 <= rate <= 96000:
+            self.sample_rate = rate
+        else:
+            self._log(f'Invalid websocket_sample_rate {rate!r}, using {self.sample_rate}')
 
     def set_max_buffer_seconds(self, seconds: float):
         """Set maximum buffer size in seconds for backpressure handling"""
@@ -456,9 +540,10 @@ class WebSocketRealtimeClientBase(RealtimeAudioClientBase):
             if not self.receiver_running:
                 self.receiver_running = True
                 start_receiver = True
+                events = self.event_queue
 
         if start_receiver:
-            self.receiver_thread = threading.Thread(target=self._receiver_loop, daemon=True)
+            self.receiver_thread = threading.Thread(target=self._receiver_loop, args=(events,), daemon=True)
             self.receiver_thread.start()
 
         self._after_open(ws)
@@ -526,15 +611,20 @@ class WebSocketRealtimeClientBase(RealtimeAudioClientBase):
                     self._reconnect_threads.add(reconnect_thread)
                 reconnect_thread.start()
 
-    def _receiver_loop(self):
-        """Background thread to process incoming events"""
-        while self.receiver_running:
+    def _receiver_loop(self, events):
+        """Background thread to process incoming events.
+
+        Blocks rather than polls: an idle connection can stay open for hours.
+        Teardown hands the next session a fresh queue and wakes this one with None.
+        Ownership is the queue, not receiver_running: a quick reopen sets that
+        flag again while this thread may still be draining the old session.
+        """
+        while True:
+            event = events.get()
+            if event is None or events is not self.event_queue:
+                return
             try:
-                # Get event with timeout
-                event = self.event_queue.get(timeout=0.1)
                 self._handle_event(event)
-            except Empty:
-                continue
             except Exception as e:
                 self._log(f'Error in receiver loop: {e}')
 
@@ -544,6 +634,8 @@ class WebSocketRealtimeClientBase(RealtimeAudioClientBase):
             return False
         try:
             self._reconnecting = True
+            self._report_connection('reconnecting')
+            announced_retry = False
             while not self._stop_event.is_set() and self.reconnect_attempts < self.max_reconnect_attempts:
                 delay = self.reconnect_delays[min(self.reconnect_attempts, len(self.reconnect_delays) - 1)]
                 self.reconnect_attempts += 1
@@ -562,9 +654,15 @@ class WebSocketRealtimeClientBase(RealtimeAudioClientBase):
                     return False
 
                 if self._connect_internal():
+                    self._report_connection('reconnected')
                     return True
 
+                if not announced_retry and self.reconnect_attempts < self.max_reconnect_attempts:
+                    self._report_connection('retrying')
+                    announced_retry = True
+
             self._log('Max reconnection attempts reached')
+            self._report_connection('failed')
             return False
         finally:
             self._reconnecting = False
@@ -600,6 +698,8 @@ class WebSocketRealtimeClientBase(RealtimeAudioClientBase):
             self._fail_pending_attempt_locked()
             self._sender_running = False
             self.receiver_running = False
+            events, self.event_queue = self.event_queue, Queue()
+            events.put(None)
             self._audio_queue.clear()
             self.audio_buffer_seconds = 0.0
             self._queue_cond.notify_all()

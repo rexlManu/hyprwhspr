@@ -17,6 +17,19 @@ from recording_control_server import RecordingControlServer
 SECRET = 'SECRET-private-label-token-user-path'
 
 
+class LegacyConfigTests(unittest.TestCase):
+    def test_hyprland_bindings_key_migrates_to_neutral_name(self):
+        normalized, migrations = diag.normalize_legacy_config({'use_hypr_bindings': True})
+        self.assertEqual(normalized, {'external_bindings': True})
+        self.assertIn("'use_hypr_bindings' -> 'external_bindings'", migrations)
+        # The new key wins; a leftover alias is always a migration so loads drop it.
+        normalized, migrations = diag.normalize_legacy_config({'use_hypr_bindings': True, 'external_bindings': False})
+        self.assertEqual(normalized, {'external_bindings': False})
+        self.assertEqual(len(migrations), 1)
+        normalized, migrations = diag.normalize_legacy_config({'use_hypr_bindings': True, 'external_bindings': True})
+        self.assertEqual((normalized, migrations), ({'external_bindings': True}, ["'use_hypr_bindings' dropped"]))
+
+
 @unittest.skipUnless(importlib.util.find_spec("jsonschema") is not None, "jsonschema is required for schema validation tests")
 class ValidationTests(unittest.TestCase):
     def setUp(self):
@@ -71,7 +84,8 @@ class ValidationTests(unittest.TestCase):
                       {'threads': True}, {'recording_mode': 'invalid'},
                       {'applications': {SECRET: {'auto_paste': 12}}},
                       {'audio_volume': float('nan')}, {'rest_timeout': float('inf')},
-                      {'push_to_talk': 'false'}, {'audio_device': []}):
+                      {'push_to_talk': 'false'}, {'audio_device': []},
+                      {'use_hypr_bindings': 'true'}):
             with self.subTest(value=value):
                 _, findings, _ = self.validate(value)
                 self.assertTrue(any(f['severity'] == 'error' for f in findings))
@@ -79,12 +93,35 @@ class ValidationTests(unittest.TestCase):
 
     def test_legacy_aliases_and_prompts(self):
         config, findings, _ = self.validate({'push_to_talk': True, 'audio_device': 2,
-            'whisper_prompt_de': SECRET, SECRET: SECRET})
+            'use_hypr_bindings': True, 'whisper_prompt_de': SECRET, SECRET: SECRET})
         self.assertEqual(config['recording_mode'], 'push_to_talk')
         self.assertEqual(config['audio_device_id'], 2)
+        self.assertTrue(config['external_bindings'])
+        self.assertNotIn('use_hypr_bindings', config)
         self.assertEqual(sum(f['check_id'] == 'config.unknown' for f in findings), 1)
         self.assertFalse(any(f['severity'] == 'error' for f in findings))
         self.assertNotIn(SECRET, json.dumps(findings))
+
+    def test_ignored_legacy_bindings_key_is_deprecated_not_an_error(self):
+        config, findings, _ = self.validate({'use_hypr_bindings': 'true', 'external_bindings': False})
+        self.assertFalse(config['external_bindings'])
+        self.assertFalse(any(f['severity'] == 'error' for f in findings))
+        self.assertIn('config.deprecated', {f['check_id'] for f in findings})
+
+    def test_conflicting_bindings_keys_warn_without_rewriting(self):
+        for old, new in ((False, True), (True, False)):
+            with self.subTest(old=old, new=new):
+                config, findings, _ = self.validate({
+                    'use_hypr_bindings': old, 'external_bindings': new})
+                self.assertEqual(config['external_bindings'], new)
+                conflicts = [f for f in findings if f['check_id'] == 'config.bindings_conflict']
+                self.assertEqual(len(conflicts), 1)
+                self.assertEqual(conflicts[0]['severity'], 'warning')
+                self.assertIn('takes precedence', conflicts[0]['explanation'])
+        for value in (False, True):
+            _, findings, _ = self.validate({
+                'use_hypr_bindings': value, 'external_bindings': value})
+            self.assertFalse(any(f['check_id'] == 'config.bindings_conflict' for f in findings))
 
     def test_inherited_prompt_finding_survives_other_aliases(self):
         from config_manager import ENGLISH_PROMPT
@@ -128,13 +165,41 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(findings))
         self.assertNotIn('THREADS', json.dumps(findings))
 
+    def test_live_typing_conflict_is_a_warning(self):
+        base = {'transcription_backend': 'realtime-ws', 'websocket_provider': 'custom',
+                'websocket_model': 'm', 'websocket_url': 'ws://127.0.0.1:8080/v1/realtime',
+                'websocket_live_text': 'append_only', 'realtime_live_typing': True}
+        _, findings, _ = self.validate(base)
+        self.assertNotIn('config.live_typing', {f['check_id'] for f in findings})
+        _, findings, _ = self.validate({**base, 'recording_mode': 'continuous'})
+        warning = next(f for f in findings if f['check_id'] == 'config.live_typing')
+        self.assertEqual(warning['severity'], 'warning')
+        self.assertIn('continuous', warning['explanation'])
+
+    def test_per_recording_providers_reject_long_recording_modes(self):
+        deepgram = {'transcription_backend': 'realtime-ws', 'websocket_provider': 'deepgram',
+                    'websocket_model': 'nova-3'}
+        phonon = {'transcription_backend': 'realtime-ws', 'websocket_provider': 'custom',
+                  'websocket_protocol': 'phonon', 'websocket_model': 'phonon-2',
+                  'websocket_url': 'wss://asr.example.test/stream'}
+        for name, base in (('deepgram', deepgram), ('phonon', phonon)):
+            for mode in ('continuous', 'long_form'):
+                with self.subTest(provider=name, mode=mode):
+                    _, findings, _ = self.validate({**base, 'recording_mode': mode})
+                    matches = [f for f in findings if f['check_id'] == 'config.realtime_continuous']
+                    self.assertEqual(len(matches), 1)
+                    self.assertIn('one recording at a time', matches[0]['explanation'])
+            with self.subTest(provider=name, mode='toggle'):
+                _, findings, _ = self.validate({**base, 'recording_mode': 'toggle'})
+                self.assertNotIn('config.realtime_continuous', {f['check_id'] for f in findings})
+
     def test_schema_url_is_never_followed(self):
         _, findings, _ = self.validate({'$schema': 'https://' + SECRET})
         self.assertFalse(any(f['severity'] == 'error' for f in findings))
 
     def test_compatibility(self):
         _, findings, _ = self.validate({'secondary_language': 'fr', 'grab_keys': True,
-            'use_hypr_bindings': True, 'transcription_backend': 'realtime-ws',
+            'external_bindings': True, 'transcription_backend': 'realtime-ws',
             'websocket_provider': 'openai', 'websocket_model': 'gpt-transcribe',
             'recording_mode': 'continuous', 'realtime_mode': 'converse'})
         ids = {f['check_id'] for f in findings}
@@ -221,6 +286,39 @@ class SnapshotTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_nix_checks_packaged_python_and_reports_unsupported_backend(self):
+        config = diag.build_default_config()
+        config['transcription_backend'] = 'nvidia'
+        calls = []
+
+        def probe(args):
+            calls.append(args)
+            if '-c' in args:
+                modules = args[3:]
+                return SimpleNamespace(stdout=json.dumps({'python': [3, 13, 0],
+                    'modules': {name: True for name in modules},
+                    'metadata': {name: True for name in modules}}), returncode=0)
+            return SimpleNamespace(stdout='', stderr='', returncode=1)
+
+        with mock.patch.dict('os.environ', {'HYPRWHSPR_INSTALL_METHOD': 'nix',
+                                          'HYPRWHSPR_BACKEND_ENV': '/nix/store/test-python'}), \
+                mock.patch.object(diag, 'validate_config', return_value=(config, [], False)), \
+                mock.patch.object(diag.Probes, 'run', side_effect=probe), \
+                mock.patch.object(diag.Probes, 'live', return_value=None), \
+                mock.patch.object(diag.shutil, 'which', return_value=None), \
+                mock.patch.object(diag.Path, 'glob', return_value=[]):
+            report, _ = diag.build_report()
+        self.assertEqual(calls[0][0], '/nix/store/test-python/bin/python')
+        errors = [f for f in report['findings'] if f['check_id'] == 'dependency.backend']
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]['severity'], 'error')
+        self.assertIn('does not include', errors[0]['explanation'])
+        self.assertIn('cpu, pywhispercpp', errors[0]['next_step'])
+        # A rebuild cannot add an unsupported backend's modules; none are probed.
+        self.assertEqual(calls[0][3:], [])
+        self.assertFalse([f for f in report['findings'] if f['check_id'].startswith('dependency.')
+                          and f['check_id'] != 'dependency.backend'])
+
     def test_cloud_report_privacy_in_both_formats(self):
         config = diag.build_default_config()
         config.update(transcription_backend='rest-api', rest_api_key=SECRET,

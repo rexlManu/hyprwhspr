@@ -5,11 +5,13 @@ import math
 try:
     from .backend_utils import normalize_backend
     from .openai_realtime_models import uses_manual_commit
-    from .text_injector import preprocess_text
+    from .realtime_protocols import resolve_protocol
+    from .text_processing import preprocess_text, resolve_processing_context
 except ImportError:
     from backend_utils import normalize_backend
     from openai_realtime_models import uses_manual_commit
-    from text_injector import preprocess_text
+    from realtime_protocols import resolve_protocol
+    from text_processing import preprocess_text, resolve_processing_context
 
 
 def _setting(config, name, default=None):
@@ -46,7 +48,12 @@ def _backend_model(config, backend):
     if backend == 'realtime-ws':
         return _setting(config, 'websocket_model', None)
     if backend == 'cohere-transcribe':
-        return 'CohereLabs/cohere-transcribe-03-2026'
+        try:
+            from .backend_utils import COHERE_MODELS
+        except ImportError:
+            from backend_utils import COHERE_MODELS
+        model = _setting(config, 'cohere_transcribe_model', 'auto')
+        return COHERE_MODELS[model][0] if model in COHERE_MODELS else f'cohere-transcribe-2.0 ({model})'
     if backend == 'qwen3-asr':
         return _setting(config, 'qwen3_asr_model', None)
     return _setting(config, 'model', None)
@@ -69,10 +76,12 @@ def classify_vad_mode(config):
     provider = str(_setting(config, 'websocket_provider', '') or '').lower()
     model = _setting(config, 'websocket_model', None)
     realtime_mode = _setting(config, 'realtime_mode', 'transcribe')
-    if provider == 'elevenlabs':
-        return 'provider_managed'
-    if provider == 'google':
-        return 'server_vad'
+    try:
+        protocol_vad = resolve_protocol(provider, _setting(config, 'websocket_protocol', None)).vad
+    except ValueError:
+        protocol_vad = None
+    if protocol_vad:
+        return protocol_vad
     if realtime_mode == 'converse' or uses_manual_commit(model):
         return 'manual_commit'
     return 'server_vad'
@@ -89,12 +98,16 @@ def classify_boundary_mode(config):
     return 'manual_stop'
 
 
-def build_processing_trace(raw, config):
+def build_processing_trace(raw, config, *, context=None):
     """Return JSON-serializable processing output and active daemon settings."""
     backend = normalize_backend(_setting(config, 'transcription_backend', 'pywhispercpp'))
+    context = context or resolve_processing_context(config)
+    profile = context.profile if _setting(config, 'symbol_replacements', True) else None
     trace = {
         'raw': raw,
-        'preprocessed': preprocess_text(raw, config),
+        'preprocessed': preprocess_text(raw, config, context=context),
+        'output_language': context.output_language,
+        'spoken_command_language': profile.language if profile else None,
         'backend': backend,
         'model': _backend_model(config, backend),
         'recording_mode': _setting(config, 'recording_mode', 'toggle'),

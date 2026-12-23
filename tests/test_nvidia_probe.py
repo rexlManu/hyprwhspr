@@ -42,5 +42,44 @@ class NvidiaProbeTests(unittest.TestCase):
             which=lambda _name: 'nvidia-smi'))
 
 
+class GpuMemoryTests(unittest.TestCase):
+    LISTING = 'GPU-aaaa, 24576\nGPU-bbbb, 4096\n'
+
+    @staticmethod
+    def _runner(memory, memory_code=0):
+        def run(command, **_kwargs):
+            if command == ['lspci']:
+                return subprocess.CompletedProcess(command, 0, 'NVIDIA', '')
+            if '-L' in command:
+                return subprocess.CompletedProcess(command, 0, 'GPU 0: NVIDIA RTX', '')
+            return subprocess.CompletedProcess(command, memory_code, memory, '')
+        return run
+
+    def _probe(self, visible, listing=LISTING):
+        return nvidia_probe.gpu_memory_bytes(self._runner(listing), which=lambda _name: 'nvidia-smi',
+                                             visible=visible)
+
+    def test_single_gpu_reports_its_memory(self):
+        self.assertEqual(self._probe(None, 'GPU-aaaa, 16376\n'), 16376 * 1024 ** 2)
+
+    def test_unknown_mapping_assumes_the_smallest_gpu(self):
+        for visible in (None, '1', '0,1'):
+            with self.subTest(visible=visible):
+                self.assertEqual(self._probe(visible), 4096 * 1024 ** 2)
+
+    def test_uuid_selects_that_gpu(self):
+        self.assertEqual(self._probe('GPU-aaaa'), 24576 * 1024 ** 2)
+
+    def test_hidden_gpus_read_as_zero(self):
+        for visible in ('', '-1'):
+            with self.subTest(visible=visible):
+                self.assertEqual(self._probe(visible), 0)
+
+    def test_garbage_or_no_gpu_reads_as_zero(self):
+        self.assertEqual(self._probe(None, '[N/A]\n'), 0)
+        self.assertEqual(nvidia_probe.gpu_memory_bytes(
+            self._runner(self.LISTING), which=lambda _name: None), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

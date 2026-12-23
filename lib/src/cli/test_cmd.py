@@ -15,9 +15,9 @@ except ImportError:
     from backend_installer import PYWHISPERCPP_MODELS_DIR
 
 try:
-    from ..backend_utils import normalize_backend
+    from ..backend_utils import is_valid_http_url, normalize_backend, redact_url
 except ImportError:
-    from backend_utils import normalize_backend
+    from backend_utils import is_valid_http_url, normalize_backend, redact_url
 
 try:
     from ..credential_manager import get_credential
@@ -121,7 +121,14 @@ def test_command(live: bool = False, mic_only: bool = False):
             log_error("REST endpoint URL not configured")
             all_passed = False
         else:
-            log_success(f"Endpoint: {endpoint_url}")
+            log_success(f"Endpoint: {redact_url(endpoint_url)}")
+            fallbacks = config.get_setting('rest_fallback_endpoint_urls', [])
+            for fallback in fallbacks if isinstance(fallbacks, list) else []:
+                fallback = fallback.strip() if isinstance(fallback, str) else fallback
+                if is_valid_http_url(fallback):
+                    log_success(f"Fallback: {redact_url(fallback)}")
+                else:
+                    log_warning(f"Fallback ignored (not an http(s) URL): {redact_url(fallback) or fallback!r}")
 
             # Check credentials
             provider_id = config.get_setting('rest_api_provider')
@@ -161,6 +168,10 @@ def test_command(live: bool = False, mic_only: bool = False):
                 log_success(f"Provider: {provider_id}, Model: {model_id}")
                 log_success("Credentials configured")
                 backend_ready = True
+            elif provider_id == 'custom':
+                log_success(f"Provider: custom, Model: {model_id}")
+                log_warning("No API key (most self-hosted servers need none)")
+                backend_ready = True
             else:
                 log_error(f"API key not found for provider: {provider_id}")
                 all_passed = False
@@ -192,11 +203,14 @@ def test_command(live: bool = False, mic_only: bool = False):
         try:
             from transformers import AutoModelForSpeechSeq2Seq  # noqa: F401
             log_success("Cohere Transcribe (transformers) available")
-            hf_cache = Path.home() / '.cache' / 'huggingface' / 'hub' / 'models--CohereLabs--cohere-transcribe-03-2026'
-            if hf_cache.exists():
+            try:
+                from ..backend_utils import COHERE_MODELS, cohere_model_cached
+            except ImportError:
+                from backend_utils import COHERE_MODELS, cohere_model_cached
+            if any(cohere_model_cached(model) for model in COHERE_MODELS):
                 log_success("Model weights cached in ~/.cache/huggingface/hub/")
             else:
-                log_warning("Model weights not yet downloaded — will fetch on first use (~4 GB)")
+                log_warning("Model weights not downloaded. Run: hyprwhspr model download")
             backend_ready = True
         except ImportError:
             log_error("transformers not installed. Run: hyprwhspr setup and select cohere-transcribe")

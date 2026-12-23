@@ -18,6 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'src'))
 import parakeet_cpp_runtime as runtime
 import parakeet_cpp_installer as installer
+import backend_installer
 from backends.parakeet_cpp_backend import ParakeetCppBackend
 from whisper_manager import WhisperManager
 from tests.text_injector_helpers import ConfigStub
@@ -75,6 +76,31 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(resample.call_args.args[1:], (32000, 16000))
         self.library.parakeet_capi_free_string.assert_not_called()
         self.library.parakeet_capi_last_error.assert_called_once_with(123)
+
+    def _sent_audio(self, audio):
+        sent = []
+        def transcribe(ctx, pcm, count, rate, decoder):
+            sent.append(np.ctypeslib.as_array(pcm, shape=(count,)).copy())
+        self.library.parakeet_capi_transcribe_pcm.side_effect = transcribe
+        self.library.parakeet_capi_last_error.return_value = b'mock'
+        self.backend.transcribe(audio)
+        return sent[0]
+
+    def test_long_pauses_are_shortened_to_one_second(self):
+        # Parakeet dropped whole sentences spoken after 1.5-2.6 s pauses (#268)
+        speech = (0.1 * np.sin(np.arange(8000) * 0.3)).astype(np.float32)
+        def pause(seconds):
+            return np.random.default_rng(0).normal(0, 1e-3, int(seconds * 16000)).astype(np.float32)
+        np.testing.assert_array_equal(
+            self._sent_audio(np.concatenate([speech, pause(5), speech, pause(0.8), speech])),
+            np.concatenate([speech, pause(5)[:8000], pause(5)[-8000:], speech, pause(0.8), speech]))
+
+    def test_digital_silence_floor_leaves_pauses_intact(self):
+        # Gated or muted input: exact zeros set the floor, so room noise isn't a pause
+        speech = (0.1 * np.sin(np.arange(8000) * 0.3)).astype(np.float32)
+        noise = np.random.default_rng(0).normal(0, 1e-3, 48000).astype(np.float32)
+        audio = np.concatenate([np.zeros(16000, np.float32), speech, noise, speech, np.zeros(16000, np.float32)])
+        np.testing.assert_array_equal(self._sent_audio(audio), audio)
 
     def test_empty_invalid_audio_and_unload(self):
         for audio in (np.array([]), np.ones((2, 3)), np.array([float('nan')])):
@@ -289,13 +315,13 @@ class InstallerTests(unittest.TestCase):
                 return False
         _, fetch, _, _ = installer._model_primitives()
         path = self.root / 'model.gguf'
-        with mock.patch.object(installer.urllib.request, 'urlopen', return_value=Response(b'abcd')) as urlopen:
+        with mock.patch.object(backend_installer.urllib.request, 'urlopen', return_value=Response(b'abcd')) as urlopen:
             fetch('https://example.invalid/model', path, 4)
         self.assertEqual(urlopen.call_args.kwargs['timeout'], 60)
         self.assertEqual(path.read_bytes(), b'abcd')
-        with mock.patch.object(installer.urllib.request, 'urlopen', return_value=Response(b'abcde')):
-            with self.assertRaisesRegex(RuntimeError, 'safety limit'):
-                fetch('https://example.invalid/model', path, 4)
+        with mock.patch.object(backend_installer.urllib.request, 'urlopen', return_value=Response(b'abcde')):
+            with self.assertRaisesRegex(RuntimeError, 'more data'):
+                fetch('https://example.invalid/model', self.root / 'oversized.gguf', 4)
 
     def test_present_model_skips_download_and_rehash(self):
         fetch, matches = mock.Mock(), mock.Mock()

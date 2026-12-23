@@ -1,5 +1,6 @@
 """Safety and path contracts for the pinned llama.cpp sidecar runtime."""
 
+import hashlib
 import io
 import os
 import sys
@@ -206,6 +207,188 @@ class DeviceResolutionTests(unittest.TestCase):
     def test_detect_falls_back_to_cpu_without_vulkaninfo(self):
         with mock.patch.object(qwen3_asr_runtime.shutil, "which", return_value=None):
             self.assertEqual(qwen3_asr_runtime.detect_device(), "cpu")
+
+
+class NixRuntimeTests(unittest.TestCase):
+    def test_nix_runtime_root_replaces_the_xdg_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = root / "vulkan" / "bin" / "llama-server"
+            server.parent.mkdir(parents=True)
+            server.write_bytes(b"ELF")
+            server.chmod(0o755)
+            xdg = qwen3_asr_runtime.QWEN3_ASR_RUNTIMES_DIR
+            before = sorted(p.name for p in xdg.rglob("*")) if xdg.exists() else []
+            with mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}):
+                self.assertEqual(qwen3_asr_runtime.server_path("vulkan"), server)
+                self.assertTrue(qwen3_asr_runtime.runtime_installed("vulkan"))
+            after = sorted(p.name for p in xdg.rglob("*")) if xdg.exists() else []
+            self.assertEqual(before, after)
+
+    def test_nix_runtime_refuses_to_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}), \
+                    mock.patch.object(qwen3_asr_runtime, "QWEN3_ASR_RUNTIMES_DIR", root / "xdg"), \
+                    mock.patch.object(backend_installer, "_download_llama_runtime") as download:
+                self.assertFalse(
+                    backend_installer.install_qwen3_asr_runtime("vulkan", force=True))
+            download.assert_not_called()
+
+    def test_nix_runtime_present_skips_download_when_forced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "store"
+            server = root / "vulkan" / "bin" / "llama-server"
+            server.parent.mkdir(parents=True)
+            server.write_bytes(b"ELF")
+            server.chmod(0o755)
+            with mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}), \
+                    mock.patch.object(qwen3_asr_runtime, "QWEN3_ASR_RUNTIMES_DIR", Path(tmp) / "xdg"), \
+                    mock.patch.object(backend_installer, "_download_llama_runtime") as download:
+                self.assertTrue(
+                    backend_installer.install_qwen3_asr_runtime("vulkan", force=True))
+            download.assert_not_called()
+
+    @staticmethod
+    def _store(tmp, devices, version=None):
+        root = Path(tmp) / "store"
+        for device in devices:
+            server = root / device / "bin" / "llama-server"
+            server.parent.mkdir(parents=True)
+            server.write_bytes(b"ELF")
+            server.chmod(0o755)
+        if version is not None:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "version").write_text(version + "\n")
+        return root
+
+    def test_auto_probes_the_hardware_when_every_device_is_packaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._store(tmp, ("cpu", "vulkan"))
+            for detected in ("cpu", "vulkan"):
+                with self.subTest(detected=detected), \
+                        mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}), \
+                        mock.patch.object(qwen3_asr_runtime, "detect_device", return_value=detected):
+                    self.assertEqual(
+                        qwen3_asr_runtime.resolve_device(DeviceResolutionTests.Config("auto")),
+                        detected)
+
+    def test_resolve_device_stays_inside_packaged_devices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._store(tmp, ("cpu",))
+            with mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}), \
+                    mock.patch.object(qwen3_asr_runtime, "detect_device", return_value="vulkan"):
+                self.assertEqual(qwen3_asr_runtime.packaged_devices(), ("cpu",))
+                for requested in ("auto", "vulkan"):
+                    with self.subTest(requested=requested):
+                        self.assertEqual(
+                            qwen3_asr_runtime.resolve_device(
+                                DeviceResolutionTests.Config(requested), force_probe=True),
+                            "cpu")
+
+    def test_runtime_release_reports_the_packaged_llama_cpp(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HYPRWHSPR_QWEN3_ASR_RUNTIME", None)
+            self.assertEqual(qwen3_asr_runtime.runtime_release(),
+                             qwen3_asr_runtime.LLAMA_CPP_RELEASE)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._store(tmp, ("cpu",), version="1.0.0")
+            with mock.patch.dict(os.environ, {"HYPRWHSPR_QWEN3_ASR_RUNTIME": str(root)}):
+                self.assertEqual(qwen3_asr_runtime.runtime_release(), "1.0.0")
+                (root / "version").unlink()
+                self.assertEqual(qwen3_asr_runtime.runtime_release(), "nixpkgs")
+
+
+class ModelContractTests(unittest.TestCase):
+    def test_every_model_has_pinned_metadata_and_flat_local_paths(self):
+        self.assertIn("oruk-fourier-2b", qwen3_asr_runtime.QWEN3_ASR_MODELS)
+        local = [p.name for n in qwen3_asr_runtime.QWEN3_ASR_MODELS
+                 for p in qwen3_asr_runtime.model_paths(n)]
+        self.assertEqual(len(local), len(set(local)))
+        for name, meta in qwen3_asr_runtime.QWEN3_ASR_MODELS.items():
+            with self.subTest(model=name):
+                self.assertIn("/", meta["repo"])
+                self.assertRegex(meta["revision"], r"^[0-9a-f]{40}$")
+                decoder, projector = qwen3_asr_runtime.model_paths(name)
+                for role, path in (("decoder", decoder), ("projector", projector)):
+                    remote_path, size, digest = meta[role]
+                    self.assertGreater(size, 0)
+                    self.assertRegex(digest, r"^[0-9a-f]{64}$")
+                    self.assertEqual(path.parent, qwen3_asr_runtime.QWEN3_ASR_MODELS_DIR)
+                    self.assertEqual(path.name, Path(remote_path).name)
+
+    def test_oruk_fourier_download_fetches_nested_remote_and_stores_flat(self):
+        meta = qwen3_asr_runtime.QWEN3_ASR_MODELS["oruk-fourier-2b"]
+        dec_remote = meta["decoder"][0]
+        proj_remote = meta["projector"][0]
+        self.assertIn("/", dec_remote)
+        self.assertIn("/", proj_remote)
+
+        dec_bytes = b"fourier-decoder-gguf"
+        proj_bytes = b"fourier-mmproj-gguf"
+        dec_sha = hashlib.sha256(dec_bytes).hexdigest()
+        proj_sha = hashlib.sha256(proj_bytes).hexdigest()
+        patched_models = {
+            **qwen3_asr_runtime.QWEN3_ASR_MODELS,
+            "oruk-fourier-2b": {
+                "repo": meta["repo"],
+                "revision": meta["revision"],
+                "decoder": (dec_remote, len(dec_bytes), dec_sha),
+                "projector": (proj_remote, len(proj_bytes), proj_sha),
+            },
+        }
+        state = {}
+        urls = []
+
+        def fake_retrieve(url, dest, *args):
+            urls.append(url)
+            payload = dec_bytes if url.endswith(dec_remote) else proj_bytes
+            Path(dest).write_bytes(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "models"
+            with mock.patch.object(qwen3_asr_runtime, "QWEN3_ASR_MODELS", patched_models), \
+                    mock.patch.object(qwen3_asr_runtime, "QWEN3_ASR_MODELS_DIR", models_dir), \
+                    mock.patch.object(backend_installer, "QWEN3_ASR_MODELS", patched_models), \
+                    mock.patch.object(backend_installer, "QWEN3_ASR_MODELS_DIR", models_dir), \
+                    mock.patch.object(backend_installer, "_stream_model",
+                                      side_effect=fake_retrieve) as retrieve, \
+                    mock.patch.object(backend_installer, "get_state",
+                                      side_effect=lambda k, default=None: state.get(k, default)), \
+                    mock.patch.object(backend_installer, "set_state",
+                                      side_effect=lambda k, v: state.__setitem__(k, v)), \
+                    mock.patch("managed_install.record_ownership", return_value=True):
+                self.assertFalse(qwen3_asr_runtime.model_installed("oruk-fourier-2b"))
+                self.assertTrue(backend_installer.download_qwen3_asr_model("oruk-fourier-2b"))
+                self.assertTrue(qwen3_asr_runtime.model_installed("oruk-fourier-2b"))
+
+                expected_prefix = (
+                    f"https://huggingface.co/{meta['repo']}/resolve/{meta['revision']}/"
+                )
+                self.assertEqual(urls, [expected_prefix + dec_remote, expected_prefix + proj_remote])
+
+                decoder_path, projector_path = qwen3_asr_runtime.model_paths("oruk-fourier-2b")
+                self.assertEqual(decoder_path, models_dir / Path(dec_remote).name)
+                self.assertEqual(projector_path, models_dir / Path(proj_remote).name)
+                self.assertTrue(decoder_path.is_file())
+                self.assertTrue(projector_path.is_file())
+                self.assertFalse((models_dir / "gguf").exists())
+                self.assertEqual(list(models_dir.glob("*.partial")), [])
+
+                # Second call reuses the verified cache without downloading again.
+                retrieve.reset_mock()
+                self.assertTrue(backend_installer.download_qwen3_asr_model("oruk-fourier-2b"))
+                retrieve.assert_not_called()
+
+    def test_oruk_fourier_download_rejects_checksum_mismatch_and_cleans_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "models"
+            with mock.patch.object(backend_installer, "QWEN3_ASR_MODELS_DIR", models_dir), \
+                    mock.patch.object(backend_installer, "_stream_model",
+                                      side_effect=lambda url, dest, *args: Path(dest).write_bytes(b"bad")), \
+                    mock.patch.object(backend_installer, "get_state", return_value=None):
+                self.assertFalse(backend_installer.download_qwen3_asr_model("oruk-fourier-2b"))
+            self.assertEqual(list(models_dir.glob("*")), [])
 
 
 if __name__ == "__main__":

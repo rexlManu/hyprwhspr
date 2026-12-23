@@ -11,11 +11,30 @@ DEFAULT_HALLUCINATION_MARKERS = [
     'blank audio', 'blank', 'silence', 'no speech',
     'you', 'thank you', 'thanks for watching', 'thank you for watching',
     'video playback', 'music', 'music playing', 'keyboard clicking',
+    "merci d'avoir regardé cette vidéo", 'merci d’avoir regardé cette vidéo',
+    'sous-titrage société radio-canada', 'sous-titrage société radio canada',
+    'sous-titrage : société radio-canada', 'sous-titrage: société radio-canada',
 ]
 
 
 def _normalize(text: str) -> str:
-    return text.lower().replace('_', ' ').strip('[]().!?, ')
+    # Recognizers can emit nonbreaking spaces before French punctuation or
+    # wrap a phrase across lines. Match words independently of whitespace.
+    return ' '.join(text.lower().replace('_', ' ').split()).strip('[]().!?, ')
+
+
+def could_be_hallucination(text: str, markers=None) -> bool:
+    """True if text is a marker or the opening words of one ("Thank" of
+    "thank you"), for text that arrives a few words at a time."""
+    if is_hallucination(text, markers):
+        return True
+    if markers is None:
+        markers = DEFAULT_HALLUCINATION_MARKERS
+    words = _normalize(text).split()
+    return bool(words) and any(
+        _normalize(marker).split()[:len(words)] == words
+        for marker in markers if marker
+    )
 
 
 def is_hallucination(text: str, markers=None) -> bool:

@@ -20,6 +20,34 @@ class ConfigManagerPersistenceTests(unittest.TestCase):
         ):
             return config_manager.ConfigManager(verbose=False)
 
+    def test_legacy_bindings_key_migrates_and_is_not_rewritten(self):
+        import managed_install
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(managed_install, 'record_ownership'):
+            root = Path(tmp)
+            path = root / "config.json"
+            for legacy, current in ((True, None), (True, True), (True, False)):
+                with self.subTest(legacy=legacy, current=current):
+                    raw = {"use_hypr_bindings": legacy}
+                    if current is not None:
+                        raw["external_bindings"] = current
+                    path.write_text(json.dumps(raw))
+                    manager = self._manager(root)
+                    expected = legacy if current is None else current
+                    self.assertEqual(manager.get_setting("external_bindings"), expected)
+                    self.assertNotIn("use_hypr_bindings", json.loads(path.read_text(encoding="utf-8")))
+
+    def test_boolean_clipboard_behavior_migrates_to_a_mode(self):
+        import managed_install
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(managed_install, 'record_ownership'):
+            root = Path(tmp)
+            path = root / "config.json"
+            for legacy, mode in ((True, "clear"), (False, "restore"), ("keep", "keep")):
+                with self.subTest(legacy=legacy):
+                    path.write_text(json.dumps({"clipboard_behavior": legacy}))
+                    self.assertEqual(self._manager(root).get_setting("clipboard_behavior"), mode)
+
     def test_save_atomically_replaces_config_with_sparse_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

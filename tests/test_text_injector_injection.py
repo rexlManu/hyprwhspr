@@ -19,6 +19,7 @@ from text_injector import (
     preprocess_text,
     _LazyPyperclip,
     _PostTranscriptionHookOutcome,
+    ClipboardData,
 )
 
 
@@ -26,6 +27,16 @@ import keyboard_layout
 import text_injector
 
 from tests.text_injector_helpers import ConfigStub, make_injector
+
+
+class ImmediateThread:
+    """Run a restore thread's target inline."""
+
+    def __init__(self, target, daemon):
+        self.target = target
+
+    def start(self):
+        self.target()
 
 
 class TextInjectorInjectionTests(unittest.TestCase):
@@ -59,6 +70,92 @@ class TextInjectorInjectionTests(unittest.TestCase):
 
     def _injector(self):
         return make_injector()
+
+    def test_clipboard_behavior_after_a_one_shot_paste(self):
+        for mode, restored, cleared in (
+            (None, True, False), ('restore', True, False), ('keep', False, False),
+            ('clear', False, True), ('bogus', True, False),
+        ):
+            with self.subTest(mode=mode):
+                injector = self._injector()
+                settings = {'clipboard_clear_delay': 2.0}
+                if mode is not None:
+                    settings['clipboard_behavior'] = mode
+                injector.config_manager = ConfigStub(settings)
+                injector.xdotool_available = True
+                with (
+                    mock.patch.object(injector, '_save_clipboard', return_value=b'old'),
+                    mock.patch.object(injector, '_copy_text_to_clipboard', return_value=True),
+                    mock.patch.object(injector, '_is_x11_session', return_value=True),
+                    mock.patch.object(injector, '_send_paste_keys_xdotool', return_value=True),
+                    mock.patch.object(injector, '_restore_clipboard') as restore,
+                    mock.patch.object(injector, '_clear_clipboard') as clear,
+                    mock.patch('text_injector.time.sleep'),
+                ):
+                    self.assertTrue(injector._paste_via_clipboard('hello', 'ctrl+v', False, False))
+                self.assertEqual(restore.called, restored)
+                self.assertEqual(clear.called, cleared)
+                if restored:
+                    restore.assert_called_once_with(b'old', injected=b'hello', delay=2.0)
+                if cleared:
+                    clear.assert_called_once_with(b'hello', 2.0)
+
+    def test_clipboard_mode_reads_the_setting_defensively(self):
+        injector = self._injector()
+        injector.config_manager = types.SimpleNamespace(
+            get_setting=mock.Mock(side_effect=RuntimeError('bad config')))
+        self.assertEqual(injector._clipboard_mode(), 'restore')
+        injector.config_manager = None
+        self.assertEqual(injector._clipboard_mode(), 'restore')
+
+    def test_invalid_clipboard_settings_fall_back_and_say_so(self):
+        injector = self._injector()
+        injector.config_manager = ConfigStub({'clipboard_behavior': 'Keep'})
+        with mock.patch('text_injector.log') as log:
+            self.assertEqual(injector._clipboard_mode(), 'restore')
+            self.assertEqual(injector._clipboard_mode(), 'restore')
+        log.assert_called_once()
+        for delay in ('5s', -1, True, float('nan')):
+            with self.subTest(delay=delay):
+                injector.config_manager = ConfigStub({'clipboard_clear_delay': delay})
+                with mock.patch('text_injector.log') as log:
+                    self.assertEqual(injector._clipboard_clear_delay(), 5.0)
+                log.assert_called_once()
+
+    def test_clear_empties_the_clipboard_only_while_it_holds_the_dictation(self):
+        for current, expect_clear in ((b'hello', True), (b'copied since', False)):
+            with self.subTest(current=current):
+                injector = self._injector()
+                done = []
+                with (
+                    mock.patch.object(injector, '_save_clipboard', return_value=current),
+                    mock.patch('text_injector.subprocess.run',
+                               return_value=types.SimpleNamespace(returncode=0)) as run,
+                    mock.patch('text_injector.threading.Thread') as thread,
+                    mock.patch('text_injector.time.sleep'),
+                ):
+                    thread.side_effect = lambda target, daemon: types.SimpleNamespace(
+                        start=lambda: done.append(target()))
+                    injector._clear_clipboard(b'hello', 0)
+                self.assertEqual(len(done), 1)
+                self.assertEqual(run.called, expect_clear)
+                if expect_clear:
+                    self.assertEqual(run.call_args.args[0], ['wl-copy', '--clear'])
+
+    def test_clear_skips_when_a_newer_copy_superseded_it(self):
+        injector = self._injector()
+        targets = []
+        with mock.patch('text_injector.threading.Thread') as thread:
+            thread.side_effect = lambda target, daemon: types.SimpleNamespace(
+                start=lambda: targets.append(target))
+            injector._clear_clipboard(b'hello', 0)
+        injector._clipboard_generation += 1
+        with (
+            mock.patch.object(injector, '_clear_if_holding') as clear,
+            mock.patch('text_injector.time.sleep'),
+        ):
+            targets[0]()
+        clear.assert_not_called()
 
     def test_wayland_clipboard_success_does_not_use_fallback(self):
         injector = self._injector()
@@ -100,13 +197,6 @@ class TextInjectorInjectionTests(unittest.TestCase):
     def test_restore_fallback_restores_utf8_but_skips_binary(self):
         injector = self._injector()
 
-        class ImmediateThread:
-            def __init__(self, target, daemon):
-                self.target = target
-
-            def start(self):
-                self.target()
-
         with (
             mock.patch("text_injector.time.sleep"),
             mock.patch("text_injector.threading.Thread", ImmediateThread),
@@ -117,6 +207,94 @@ class TextInjectorInjectionTests(unittest.TestCase):
             injector._restore_clipboard(b"\xff\x00", delay=0)
 
         fallback.assert_called_once_with("café")
+
+    def test_wayland_clipboard_offers_text_as_plain_text(self):
+        # Sniffed by content, this sentence is application/mbox, which a
+        # terminal will not paste.
+        text = "From what I remember, that was not the right word."
+        injector = self._injector()
+        completed = types.SimpleNamespace(returncode=0)
+        with (
+            mock.patch("text_injector.shutil.which", return_value="/usr/bin/wl-copy"),
+            mock.patch("text_injector.subprocess.run", return_value=completed) as run,
+        ):
+            self.assertTrue(injector._copy_text_to_clipboard(text))
+
+        run.assert_called_once_with(
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            input=text.encode(),
+            timeout=2,
+        )
+
+    def test_wayland_restore_offers_utf8_as_text_and_leaves_binary_type_inferred(self):
+        injector = self._injector()
+
+        completed = types.SimpleNamespace(returncode=0)
+        with (
+            mock.patch("text_injector.time.sleep"),
+            mock.patch("text_injector.threading.Thread", ImmediateThread),
+            mock.patch("text_injector.shutil.which", return_value="/usr/bin/wl-copy"),
+            mock.patch("text_injector.subprocess.run", return_value=completed) as run,
+        ):
+            injector._restore_clipboard(b"From the saved clipboard", delay=0)
+            injector._restore_clipboard(b"\x89PNG\r\n\x1a\n\x00\xff", delay=0)
+
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [["wl-copy", "--type", "text/plain;charset=utf-8"], ["wl-copy"]],
+        )
+
+    def _save_with_offered_types(self, offered):
+        injector = self._injector()
+
+        def run(argv, **kwargs):
+            if argv == ["wl-paste", "--list-types"]:
+                return types.SimpleNamespace(returncode=0, stdout=offered.encode())
+            return types.SimpleNamespace(returncode=0, stdout=b"<svg/>")
+
+        with (
+            mock.patch("text_injector.shutil.which", return_value="/usr/bin/wl-paste"),
+            mock.patch("text_injector.subprocess.run", side_effect=run) as run_mock,
+        ):
+            saved = injector._save_clipboard()
+        return saved, run_mock.call_args_list[-1].args[0]
+
+    def test_clipboard_save_prefers_plain_text_when_offered(self):
+        saved, read = self._save_with_offered_types("text/html\ntext/plain;charset=utf-8\nUTF8_STRING\n")
+
+        self.assertEqual(read, ["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"])
+        self.assertEqual(saved.mime_type, "text/plain;charset=utf-8")
+
+    def test_clipboard_save_records_non_text_type(self):
+        saved, read = self._save_with_offered_types("image/svg+xml\n")
+
+        self.assertEqual(read, ["wl-paste", "--no-newline", "--type", "image/svg+xml"])
+        self.assertEqual(saved, b"<svg/>")
+        self.assertEqual(saved.mime_type, "image/svg+xml")
+
+    def test_clipboard_save_skips_x11_atoms(self):
+        saved, read = self._save_with_offered_types("TARGETS\nTIMESTAMP\nimage/svg+xml\n")
+
+        self.assertEqual(read, ["wl-paste", "--no-newline", "--type", "image/svg+xml"])
+        self.assertEqual(saved.mime_type, "image/svg+xml")
+
+    def test_wayland_restore_reoffers_saved_type(self):
+        injector = self._injector()
+        completed = types.SimpleNamespace(returncode=0)
+        with (
+            mock.patch("text_injector.time.sleep"),
+            mock.patch("text_injector.threading.Thread", ImmediateThread),
+            mock.patch("text_injector.shutil.which", return_value="/usr/bin/wl-copy"),
+            mock.patch("text_injector.subprocess.run", return_value=completed) as run,
+        ):
+            # UTF-8, but not text: must not be flattened to text/plain.
+            injector._restore_clipboard(ClipboardData(b"<svg/>", "image/svg+xml"), delay=0)
+            injector._restore_clipboard(ClipboardData(b"From the saved clipboard", "text/plain"), delay=0)
+
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [["wl-copy", "--type", "image/svg+xml"], ["wl-copy", "--type", "text/plain;charset=utf-8"]],
+        )
 
     def test_x11_skips_wayland_clipboard_tools_and_uses_xdotool_chord(self):
         injector = self._injector()
@@ -143,6 +321,34 @@ class TextInjectorInjectionTests(unittest.TestCase):
             capture_output=True,
             timeout=5,
         )
+
+    def test_xdotool_chords_use_x_keysym_names(self):
+        injector = self._injector()
+        injector.session_type = "x11"
+        completed = types.SimpleNamespace(returncode=0, stderr=b"")
+        for chord, sent in (
+            ("ctrl+tab", "ctrl+Tab"),
+            ("f5", "F5"),
+            ("shift+pageup", "shift+Page_Up"),
+            ("enter", "Return"),
+            ("super+-", "super+minus"),
+        ):
+            with self.subTest(chord=chord), mock.patch("text_injector.subprocess.run", return_value=completed) as run:
+                self.assertTrue(injector._send_paste_keys_xdotool(chord))
+                self.assertEqual(run.call_args.args[0], ["xdotool", "key", "--clearmodifiers", sent])
+
+    def test_xdotool_refuses_keys_it_cannot_name(self):
+        # xdotool exits 0 on an unknown key name, so an unmapped key would be
+        # reported as pasted while nothing was typed.
+        injector = self._injector()
+        injector.session_type = "x11"
+        injector.xdotool_available = True
+        injector.wtype_available = injector.ydotool_available = False
+        with mock.patch("text_injector.subprocess.run") as run, mock.patch("text_injector.log"):
+            self.assertFalse(injector._send_paste_keys_xdotool("ctrl+bogus"))
+        run.assert_not_called()
+        self.assertFalse(injector._chord_is_usable("ctrl+bogus"))
+        self.assertTrue(injector._chord_is_usable("ctrl+tab"))
 
     def test_x11_injection_prefers_xdotool_without_wtype_or_ydotool(self):
         injector = self._injector()
@@ -203,6 +409,26 @@ class TextInjectorInjectionTests(unittest.TestCase):
         save_clipboard.assert_not_called()
         copy.assert_not_called()
         restore_clipboard.assert_not_called()
+
+    def test_gnome_direct_typing_keeps_the_dictation_when_asked(self):
+        for mode, kept in (("restore", False), ("keep", True)):
+            with self.subTest(mode=mode):
+                injector = self._injector()
+                injector.config_manager = ConfigStub({"clipboard_behavior": mode})
+                with (
+                    mock.patch.object(injector, "_get_active_window_info", return_value=None),
+                    mock.patch.object(injector, "_is_gnome_wayland_session", return_value=True),
+                    mock.patch.object(injector, "_type_text_ydotool", return_value=True),
+                    mock.patch.object(injector, "_layout_is_type_safe", return_value=True),
+                    mock.patch.object(injector, "_copy_text_to_clipboard", return_value=True) as copy,
+                    mock.patch.object(injector, "_send_enter_if_auto_submit"),
+                    mock.patch("text_injector.time.sleep"),
+                ):
+                    self.assertTrue(injector._inject_via_clipboard_and_hotkey("hello"))
+                if kept:
+                    copy.assert_called_once_with("hello")
+                else:
+                    copy.assert_not_called()
 
     def test_application_rule_uses_custom_chord_for_emacs(self):
         injector = self._injector()
@@ -323,10 +549,54 @@ class TextInjectorInjectionTests(unittest.TestCase):
             self.assertTrue(injector._send_paste_keys_wtype("ctrl+y"))
 
         run.assert_called_once_with(
-            ["wtype", "-M", "ctrl", "-k", "y", "-m", "ctrl"],
+            ["wtype", "-p", "Insert", "-M", "ctrl", "-k", "y", "-m", "ctrl"],
             capture_output=True,
             timeout=5,
         )
+
+    def test_wtype_activates_keymap_before_paste_modifiers(self):
+        injector = self._injector()
+        completed = types.SimpleNamespace(returncode=0, stderr=b"")
+        cases = {
+            "ctrl+v": ["-M", "ctrl", "-k", "v", "-m", "ctrl"],
+            "ctrl+shift+v": ["-M", "ctrl", "-M", "shift", "-k", "v",
+                             "-m", "shift", "-m", "ctrl"],
+        }
+        for chord, expected_args in cases.items():
+            with self.subTest(chord=chord), mock.patch(
+                "text_injector.subprocess.run", return_value=completed
+            ) as run:
+                self.assertTrue(injector._send_paste_keys_wtype(chord))
+                run.assert_called_once_with(
+                    ["wtype", "-p", "Insert"] + expected_args,
+                    capture_output=True, timeout=5,
+                )
+
+    def test_wtype_unmodified_key_needs_no_leading_release(self):
+        injector = self._injector()
+        completed = types.SimpleNamespace(returncode=0, stderr=b"")
+        with mock.patch("text_injector.subprocess.run", return_value=completed) as run:
+            self.assertTrue(injector._send_paste_keys_wtype("enter"))
+        run.assert_called_once_with(
+            ["wtype", "-k", "Return"], capture_output=True, timeout=5,
+        )
+
+    def test_wtype_rejects_invalid_or_unsupported_chords_without_sending_keys(self):
+        injector = self._injector()
+        for chord in ("", "ctrl+shift", "ctrl+unknown_key"):
+            with self.subTest(chord=chord), mock.patch("text_injector.subprocess.run") as run:
+                self.assertFalse(injector._send_paste_keys_wtype(chord))
+                run.assert_not_called()
+
+    def test_wtype_reports_command_failure_and_timeout(self):
+        injector = self._injector()
+        failed = types.SimpleNamespace(returncode=1, stderr=b"rejected")
+        with mock.patch("text_injector.subprocess.run", return_value=failed):
+            self.assertFalse(injector._send_paste_keys_wtype("ctrl+v"))
+        with mock.patch(
+            "text_injector.subprocess.run", side_effect=subprocess.TimeoutExpired("wtype", 5)
+        ):
+            self.assertFalse(injector._send_paste_keys_wtype("ctrl+v"))
 
     def test_wtype_translates_named_keys_to_xkb_keysym_names(self):
         # wtype's -k resolves through libxkbcommon: case-sensitive names that
@@ -343,6 +613,7 @@ class TextInjectorInjectionTests(unittest.TestCase):
             with mock.patch("text_injector.subprocess.run", return_value=completed) as run:
                 self.assertTrue(injector._send_paste_keys_wtype(chord))
             sent = run.call_args.args[0]
+            self.assertEqual(sent[:3], ["wtype", "-p", "Insert"])
             self.assertEqual(sent[sent.index("-k") + 1], expected_key)
 
     def test_hyprland_session_detection_requires_exact_desktop_or_signature(self):
@@ -838,7 +1109,7 @@ class TextInjectorInjectionTests(unittest.TestCase):
         paste_chord.assert_called_once_with("ctrl+v")
         direct_type.assert_not_called()
         restore_clipboard.assert_called_once()
-        auto_submit.assert_called_once_with()
+        auto_submit.assert_called_once_with(expected_window=None)
 
     def test_gnome_non_us_layout_uses_clipboard_paste_not_direct_typing(self):
         # German (or any non-US) layout: ydotool type would mangle keys, so we
@@ -872,7 +1143,7 @@ class TextInjectorInjectionTests(unittest.TestCase):
         direct_type.assert_not_called()
         copy.assert_called_once_with("hello")
         paste_chord.assert_called_once_with("ctrl+v")
-        auto_submit.assert_called_once_with()
+        auto_submit.assert_called_once_with(expected_window=None)
 
     def test_gnome_non_ascii_text_uses_clipboard_paste_not_direct_typing(self):
         # Umlauts/typographic characters can't be produced by ydotool type
@@ -1450,6 +1721,52 @@ class TextInjectorInjectionTests(unittest.TestCase):
         self.assertIsNone(app)
 
 
+    def test_post_hook_timeout_configuration(self):
+        for value, expected in (
+            (5.0, 5.0), (15, 15), (0.25, 0.25),
+            (0, 5.0), (-1, 5.0), (None, 5.0), ('15', 5.0),
+            (True, 5.0), (False, 5.0), (float('inf'), 5.0),
+            (float('nan'), 5.0),
+        ):
+            with self.subTest(value=value):
+                injector = self._injector()
+                injector.config_manager = ConfigStub({
+                    "post_transcription_hook": "command",
+                    "post_transcription_hook_timeout": value,
+                })
+                completed = types.SimpleNamespace(returncode=0, stdout="cleaned", stderr="")
+                with mock.patch("text_injector.subprocess.run", return_value=completed) as run:
+                    result = injector._run_post_transcription_hook("original")
+                self.assertEqual(run.call_args.kwargs['timeout'], expected)
+                self.assertEqual(result.text, "cleaned")
+
+    def test_post_hook_default_timeout_preserves_text_on_timeout(self):
+        injector = self._injector()
+        injector.config_manager = ConfigStub({"post_transcription_hook": "command"})
+        with mock.patch(
+            "text_injector.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("command", 5.0, output="partial"),
+        ) as run:
+            result = injector._run_post_transcription_hook("original")
+        self.assertEqual(run.call_args.kwargs['timeout'], 5.0)
+        self.assertEqual(result.outcome, _PostTranscriptionHookOutcome.PRESERVE)
+        self.assertEqual(result.text, "original")
+
+    def test_post_hook_configured_timeout_preserves_text_on_timeout(self):
+        injector = self._injector()
+        injector.config_manager = ConfigStub({
+            "post_transcription_hook": "command",
+            "post_transcription_hook_timeout": 12.5,
+        })
+        with mock.patch(
+            "text_injector.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("command", 12.5, output="partial"),
+        ) as run:
+            result = injector._run_post_transcription_hook("original")
+        self.assertEqual(run.call_args.kwargs['timeout'], 12.5)
+        self.assertEqual(result.outcome, _PostTranscriptionHookOutcome.PRESERVE)
+        self.assertEqual(result.text, "original")
+
     def test_post_hook_consume_exit_code_returns_consume_result(self):
         injector = self._injector()
         injector.config_manager = ConfigStub({"post_transcription_hook": "command"})
@@ -1534,7 +1851,8 @@ class TextInjectorInjectionTests(unittest.TestCase):
         )
 
         with mock.patch.object(injector, "_inject_via_clipboard_and_hotkey") as inject:
-            self.assertEqual(injector.inject_text("Um. Uh."), InjectionOutcome.INJECTED)
+            # Nothing was inserted, and the outcome does not claim otherwise
+            self.assertEqual(injector.inject_text("Um. Uh."), InjectionOutcome.SKIPPED)
 
         inject.assert_not_called()
 
@@ -1620,6 +1938,14 @@ class WordOverrideBoundaryTests(unittest.TestCase):
     def test_single_character_override_still_matches_mid_word(self):
         self.assertEqual(self._preprocess("Straße", {"ß": "ss"}), "Strasse")
 
+    def test_override_replacements_preserve_literal_backslashes(self):
+        for replacement in ("\\", r"C:\users\notes", r"\n", r"\1", r"\g<0>"):
+            with self.subTest(replacement=replacement):
+                self.assertEqual(
+                    self._preprocess("say snippet twice", {"snippet": replacement}),
+                    f"say {replacement} twice",
+                )
+
     def test_filler_filtering_reaches_preprocessing_through_config(self):
         # Rule-level coverage lives in test_filler_filter.py; this pins the
         # config adapter and the interaction with the spoken-symbol pass, which
@@ -1680,6 +2006,59 @@ class SpokenPunctuationPreprocessingTests(unittest.TestCase):
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
                 self.assertEqual(preprocess_text(raw), expected)
+
+    def test_french_punctuation_and_formatting(self):
+        config = ConfigStub({"language": "fr"})
+        cases = {
+            "Pistes insérer deux points retour à la ligne tiret espace vérifier.": "Pistes :\n- vérifier.",
+            "Retour à la ligne. Titre": "\nTitre",
+            "Un document insérer une virgule une photo insérer un point": "Un document, une photo.",
+            "Prêt. Insérer un point.": "Prêt.",
+            "On confirme point d’interrogation": "On confirme ?",
+            "On confirme point d'exclamation": "On confirme !",
+            "Attends points de suspension": "Attends…",
+            "D’abord point-virgule ensuite": "D’abord ; ensuite",
+            "Crochet ouvrant piste crochet fermant": "[piste]",
+            "Ouvrir la parenthèse source fermer la parenthèse": "(source)",
+            "Tiret espace.": "-",
+            "Tiré du six espace lire la source": "- lire la source",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(preprocess_text(raw, config), expected)
+
+    def test_french_prose_does_not_use_english_symbol_replacements(self):
+        config = ConfigStub({"language": "fr"})
+        for raw in (
+            "Plus de temps pour un point de départ.",
+            "Point de départ.",
+            "Deux points importants à vérifier.",
+            "Relire la phrase point par point.",
+            "Passe à la ligne suivante.",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(preprocess_text(raw, config), raw)
+
+    def test_french_selection_keeps_existing_english_and_translation_behavior(self):
+        for settings in ({"language": "en"}, {"language": None},
+                         {"language": "fr", "task": "translate"}):
+            with self.subTest(settings=settings):
+                config = ConfigStub(settings)
+                self.assertEqual(preprocess_text("one plus two", config), "one + two")
+
+    def test_french_lone_bullet_spacing_follows_trailing_space(self):
+        for trailing_space in ("auto", False, True):
+            with self.subTest(trailing_space=trailing_space):
+                injector = make_injector()
+                injector.config_manager = ConfigStub(
+                    {"language": "fr", "append_trailing_space": trailing_space}
+                )
+                with mock.patch.object(
+                    injector, "_inject_via_clipboard_and_hotkey", return_value=True
+                ) as inject:
+                    self.assertEqual(injector.inject_text("tiret espace"), InjectionOutcome.INJECTED)
+                expected = "-" if trailing_space is False else "- "
+                inject.assert_called_once_with(expected, retain=True)
 
     def test_disabled_symbol_replacements_are_unchanged(self):
         config = ConfigStub({"symbol_replacements": False})

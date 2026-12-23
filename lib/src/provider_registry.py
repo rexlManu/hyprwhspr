@@ -12,8 +12,12 @@ DEFAULT_MODEL_BACKENDS: Tuple[str, ...] = ('rest-api',)
 # Provider registry with known cloud transcription providers.
 #
 # 'backends' lists which setup pickers offer a model; it defaults to
-# DEFAULT_MODEL_BACKENDS when omitted. 'realtime' carries the model's Realtime
+# DEFAULT_MODEL_BACKENDS when omitted. 'websocket_protocol' names the wire
+# protocol (realtime_protocols.PROTOCOLS); omitted means OpenAI Realtime. 'realtime' carries the model's Realtime
 # WebSocket capabilities, which drive session payloads and mode guards.
+# 'api_key_header' and 'language_field' replace the REST defaults
+# (Authorization: Bearer, a 'language' form field) for providers that differ.
+# 'request_format' names a provider-specific multipart shape (rest_api_backend).
 PROVIDERS: Dict[str, Dict] = {
     'openai': {
         'name': 'OpenAI',
@@ -97,6 +101,21 @@ PROVIDERS: Dict[str, Dict] = {
             }
         }
     },
+    'assemblyai': {
+        'name': 'AssemblyAI',
+        'endpoint': 'https://dictation.assemblyai.com/v1/transcribe',
+        'api_key_header': 'Authorization',
+        'request_format': 'assemblyai-dictation',
+        'api_key_prefix': None,
+        'api_key_description': 'AssemblyAI API key',
+        'models': {
+            'dictation': {
+                'name': 'Dictation',
+                'description': 'Removes filler words and fixes punctuation and self-corrections. Supports 32 languages.',
+                'body': {},
+            },
+        },
+    },
     'groq': {
         'name': 'Groq',
         'endpoint': 'https://api.groq.com/openai/v1/audio/transcriptions',
@@ -145,6 +164,7 @@ PROVIDERS: Dict[str, Dict] = {
         'name': 'Google (Gemini)',
         'endpoint': 'https://generativelanguage.googleapis.com/v1beta/audio/transcriptions',
         'websocket_endpoint': 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+        'websocket_protocol': 'gemini-live',
         'api_key_prefix': None,
         'api_key_description': 'Google AI API key (from aistudio.google.com)',
         'models': {
@@ -166,7 +186,9 @@ PROVIDERS: Dict[str, Dict] = {
         'name': 'ElevenLabs',
         'endpoint': 'https://api.elevenlabs.io/v1/speech-to-text',
         'websocket_endpoint': 'wss://api.elevenlabs.io/v1/speech-to-text/realtime',
+        'websocket_protocol': 'elevenlabs',
         'api_key_header': 'xi-api-key',
+        'language_field': 'language_code',
         'api_key_prefix': None,
         'api_key_description': 'ElevenLabs API key',
         'models': {
@@ -174,13 +196,32 @@ PROVIDERS: Dict[str, Dict] = {
                 'name': 'Scribe v2',
                 'description': 'Batch transcription, 90+ languages',
                 'body': {'model_id': 'scribe_v2'},
-                'backends': (),  # reference entry; no setup picker offers it
             },
             'scribe_v2_realtime': {
                 'name': 'Scribe v2 Realtime',
                 'description': 'Ultra-low latency (~150ms), 90+ languages',
                 'backends': ('realtime-ws',),
                 'realtime': {'default_mode': 'transcribe'},
+            }
+        }
+    },
+    'deepgram': {
+        'name': 'Deepgram',
+        'endpoint': 'https://api.deepgram.com/v1/listen',
+        'websocket_endpoint': 'wss://api.deepgram.com/v1/listen',
+        'websocket_protocol': 'deepgram',
+        'api_key_prefix': None,
+        'api_key_description': 'Deepgram API key',
+        'models': {
+            'nova-3': {
+                'name': 'Nova-3',
+                'description': 'Live streaming, auto-detects 10 languages',
+                'backends': ('realtime-ws',),
+                'realtime': {
+                    'default_mode': 'transcribe',
+                    'transcription_only': True,
+                    'live_text': 'revisable',
+                },
             }
         }
     }

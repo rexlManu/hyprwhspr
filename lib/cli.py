@@ -80,13 +80,14 @@ def main():
     # Only backends omarchy_command can actually configure belong here; a value
     # it does not handle installs one backend and writes another into config.
     auto_parser.add_argument('--backend',
-                             choices=['faster-whisper', 'nvidia', 'vulkan', 'cpu', 'onnx-asr', 'parakeet-cpp', 'qwen3-asr'],
-                             help='Backend to install (default: auto-detect GPU)')
-    auto_parser.add_argument('--model', help='Model to download (default: large-v3-turbo on NVIDIA, base otherwise; auto for onnx-asr)')
+                             choices=['cohere-transcribe', 'faster-whisper', 'nvidia', 'vulkan', 'cpu', 'onnx-asr', 'parakeet-cpp', 'qwen3-asr'],
+                             help='Backend to install (default: cohere-transcribe)')
+    auto_parser.add_argument('--model', help='Model to download (default: auto for Cohere/onnx-asr; large-v3-turbo for faster-whisper on NVIDIA, base for other Whisper)')
     auto_parser.add_argument('--no-waybar', action='store_true', help='Skip bar integration (Waybar/Noctalia)')
     auto_parser.add_argument('--no-mic-osd', action='store_true', help='Disable mic-osd visualization (otherwise the current setting is kept)')
     auto_parser.add_argument('--no-systemd', action='store_true', help='Skip systemd service setup')
-    auto_parser.add_argument('--hypr-bindings', action='store_true', help='Enable Hyprland compositor bindings')
+    auto_parser.add_argument('--compositor-bindings', '--hypr-bindings', dest='hypr_bindings', action='store_true',
+                             help='Let the compositor own the shortcut (Hyprland, niri, Sway, GNOME)')
     auto_parser.add_argument('--python', dest='python_path', metavar='PATH',
                              help='Path to Python executable for venv (e.g., /usr/bin/python3.14)')
 
@@ -268,6 +269,24 @@ def main():
     
     # Route to appropriate command handler
     try:
+        from installation import is_nix_install, nix_command_error, nix_summary, require_supported_backend
+        ownership_error = nix_command_error(args)
+        if ownership_error:
+            parser.exit(1, ownership_error + '\n')
+        if is_nix_install():
+            if args.command == 'install' and args.install_action == 'status':
+                print(f'Installation: {nix_summary()}. Update through your Nix configuration or profile.')
+                return
+            # Transcribe and test fail through WhisperManager; only a download
+            # would fetch a model the package cannot run.
+            if args.command == 'model' and args.model_action == 'download':
+                import json
+                from paths import CONFIG_FILE
+                if CONFIG_FILE.exists():
+                    config = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+                    if not isinstance(config, dict):
+                        raise ValueError('Configuration must be a JSON object.')
+                    require_supported_backend(config.get('transcription_backend', 'pywhispercpp'))
         if args.command == 'update' or (args.command == 'install' and args.install_action in ('repair', 'status')):
             from managed_install import main as lifecycle_main
             command = [args.command]

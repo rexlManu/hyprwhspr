@@ -2,22 +2,30 @@
 Recording control commands for hyprwhspr (external hotkey integration)
 """
 
+import errno
 import os
 import json
 import sys
 import socket
+import time
 
 try:
-    from ..paths import (RECORDING_CONTROL_FILE, RECORDING_STATUS_FILE,
-                         SOCKET_FILE)
+    from ..paths import (LONGFORM_STATE_FILE, RECORDING_CONTROL_FILE,
+                         RECORDING_STATUS_FILE, SOCKET_FILE)
 except ImportError:
-    from paths import (RECORDING_CONTROL_FILE, RECORDING_STATUS_FILE,
-                       SOCKET_FILE)
+    from paths import (LONGFORM_STATE_FILE, RECORDING_CONTROL_FILE,
+                       RECORDING_STATUS_FILE, SOCKET_FILE)
 
 try:
     from ..output_control import log_info, log_success, log_error
 except ImportError:
     from output_control import log_info, log_success, log_error
+
+
+# How long `record start` waits for the service to confirm. A refused start
+# (model loading, text still pasting) never flips the status file.
+START_CONFIRM_TIMEOUT = 1.5
+MAX_CAPTURE_ERROR_BYTES = 64 * 1024
 
 
 def record_command(action: str, language: str = None):
@@ -37,13 +45,16 @@ def record_command(action: str, language: str = None):
     import stat
 
     def is_recording() -> bool:
-        """Check if currently recording (status file exists with 'true')"""
-        if not RECORDING_STATUS_FILE.exists():
-            return False
+        """Whether the service is recording, by its state files."""
         try:
-            content = RECORDING_STATUS_FILE.read_text().strip().lower()
-            return content == 'true'
-        except Exception:
+            if RECORDING_STATUS_FILE.read_text().strip().lower() == 'true':
+                return True
+        except OSError:
+            pass
+        # Long-form never writes the status file; it keeps a state file
+        try:
+            return LONGFORM_STATE_FILE.read_text().strip() == 'RECORDING'
+        except OSError:
             return False
 
     def send_control(command: str) -> bool:
@@ -66,26 +77,22 @@ def record_command(action: str, language: str = None):
                 # Open FIFO in non-blocking mode with timeout
                 import select
                 fd = os.open(str(RECORDING_CONTROL_FILE), os.O_WRONLY | os.O_NONBLOCK)
-                fd_closed = False
                 try:
                     # Wait for FIFO to be ready for writing (service is listening)
                     _, ready, _ = select.select([], [fd], [], 2.0)
                     if not ready:
-                        os.close(fd)
-                        fd_closed = True
                         log_error("Service not responding (timeout waiting for FIFO)")
                         log_info("The service may be busy or not running properly")
                         return False
                     os.write(fd, (command + '\n').encode())
                 finally:
-                    if not fd_closed:
-                        os.close(fd)
+                    os.close(fd)
             else:
                 # Fall back to regular file write
                 RECORDING_CONTROL_FILE.write_text(command + '\n')
             return True
         except OSError as e:
-            if e.errno == 6:  # ENXIO - no reader on FIFO
+            if e.errno == errno.ENXIO:  # No reader on FIFO
                 log_error("Service not listening on control FIFO")
                 log_info("Is the hyprwhspr service running?")
                 log_info("Start it with: systemctl --user start hyprwhspr")
@@ -96,6 +103,17 @@ def record_command(action: str, language: str = None):
             log_error(f"Failed to send command: {e}")
             return False
 
+    def report_start():
+        """Say "started" only once the service has."""
+        # contrib/gnome-double-tap matches both messages; change them together
+        deadline = time.monotonic() + START_CONFIRM_TIMEOUT
+        while not is_recording():
+            if time.monotonic() >= deadline:
+                log_info("Start sent. The service did not confirm; check notifications.")
+                return
+            time.sleep(0.05)
+        log_success(f"Recording started (language: {language})" if language else "Recording started")
+
     # Build start command with optional language
     start_cmd = f'start:{language}' if language else 'start'
 
@@ -105,8 +123,7 @@ def record_command(action: str, language: str = None):
         expected = not is_recording()
         if send_control(start_cmd):
             if expected:
-                msg = f"Recording started (language: {language})" if language else "Recording started"
-                log_success(msg)
+                report_start()
             else:
                 log_info("Start sent")
 
@@ -137,8 +154,7 @@ def record_command(action: str, language: str = None):
                 log_success("Recording stopped")
         else:
             if send_control(start_cmd):
-                msg = f"Recording started (language: {language})" if language else "Recording started"
-                log_success(msg)
+                report_start()
 
     elif action == 'status':
         if is_recording():
@@ -214,17 +230,38 @@ def record_capture_command(language: str = None, trace_processing: bool = False)
             request += "\n"
             s.sendall(request.encode())
 
-            first = True
+            prefix = b"ERROR:"
+            pending = bytearray()
+            streaming = False
             while True:
                 chunk = s.recv(4096)
-                if not chunk:
-                    break
-                if first:
-                    first = False
-                    if chunk.startswith(b"ERROR:"):
-                        msg = chunk.decode().strip().removeprefix("ERROR:")
+                if not streaming:
+                    pending.extend(chunk)
+                    if pending.startswith(prefix):
+                        # A rejection is one line, possibly split across reads.
+                        del pending[MAX_CAPTURE_ERROR_BYTES:]
+                        newline = pending.find(b'\n')
+                        truncated = newline < 0 and len(pending) >= MAX_CAPTURE_ERROR_BYTES
+                        if newline < 0 and chunk and not truncated:
+                            continue
+                        diagnostic = pending if newline < 0 else pending[:newline]
+                        msg = diagnostic[len(prefix):].decode('utf-8', errors='replace').strip()
+                        if truncated:
+                            msg += ' [truncated]'
                         log_error(f"Capture rejected: {msg}")
                         sys.exit(1)
+                    if chunk and prefix.startswith(pending):
+                        continue
+                    # A mismatch (or EOF with a partial prefix) is raw output.
+                    if pending:
+                        sys.stdout.buffer.write(pending)
+                        sys.stdout.flush()
+                    pending.clear()
+                    streaming = True
+                    if chunk:
+                        continue
+                if not chunk:
+                    break
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.flush()
     except KeyboardInterrupt:

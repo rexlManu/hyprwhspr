@@ -10,11 +10,14 @@ import subprocess
 import sys
 import time
 
-from config_manager import build_default_config, normalize_legacy_config, expand_env, _ENV_PATTERN
+from config_manager import (build_default_config, normalize_legacy_config, expand_env, _ENV_PATTERN,
+                            LEGACY_BINDINGS_KEY)
 from paths import CONFIG_FILE, DATA_DIR, SOCKET_FILE
 from backend_utils import normalize_backend
 from dependency_plan import PLAN_SPECS, plan_key
+from installation import is_nix_install, is_supported_backend, nix_backends, repair_hint
 from provider_registry import get_models_for_backend, get_realtime_capabilities, get_realtime_mode
+from realtime_protocols import PROTOCOLS, live_typing_conflict, protocol_for_provider
 from session_environment import classify_display_environment
 
 ROOT = Path(os.environ.get('HYPRWHSPR_ROOT', Path(__file__).resolve().parents[2]))
@@ -57,11 +60,11 @@ def validate_config(path=None):
         return config, findings + [finding('config.validator', 'error', 'Bundled schema or validator unavailable.',
             'Install jsonschema for the CLI system Python and restore the bundled schema.')], True
     known = schema['properties']
-    aliases = {'push_to_talk', 'audio_device', 'shift_paste', 'rest_api_key'}
+    aliases = {'push_to_talk', 'audio_device', 'shift_paste', 'rest_api_key', LEGACY_BINDINGS_KEY}
     for key in raw:
         if key in aliases:
             findings.append(finding('config.deprecated', 'warning', 'A deprecated configuration alias is present.',
-                'Review legacy settings in docs/CONFIGURATION.md.'))
+                'Review legacy settings at https://hyprwhspr.com/docs/.'))
         elif key not in known and not re.fullmatch(r'whisper_prompt_[a-z]{2}', key):
             findings.append(finding('config.unknown', 'warning', 'An unknown configuration key is present (name redacted).'))
     # Validate legacy values before normalization so truthiness cannot hide bad types.
@@ -69,6 +72,15 @@ def validate_config(path=None):
         findings.append(finding('config.alias_type', 'error', 'push_to_talk must be a boolean.'))
     if 'audio_device' in raw and not (raw['audio_device'] is None or type(raw['audio_device']) in (str, int)):
         findings.append(finding('config.alias_type', 'error', 'audio_device must be a string, integer or null.'))
+    # Only checked when it is migrated; beside external_bindings it is ignored.
+    if (LEGACY_BINDINGS_KEY in raw and 'external_bindings' not in raw
+            and type(raw[LEGACY_BINDINGS_KEY]) is not bool):
+        findings.append(finding('config.alias_type', 'error', f'{LEGACY_BINDINGS_KEY} must be a boolean.'))
+    if (LEGACY_BINDINGS_KEY in raw and 'external_bindings' in raw
+            and raw[LEGACY_BINDINGS_KEY] != raw['external_bindings']):
+        findings.append(finding('config.bindings_conflict', 'warning',
+            'use_hypr_bindings and external_bindings disagree; external_bindings takes precedence.',
+            'Remove use_hypr_bindings.'))
     normalized, migrations = normalize_legacy_config(raw)
     if "'whisper_prompt' -> 'whisper_prompt_en'" in migrations:
         findings.append(finding('config.deprecated_prompt', 'warning',
@@ -97,28 +109,41 @@ def validate_config(path=None):
         path_parts = list(error.absolute_path)
         key = path_parts[0] if path_parts and path_parts[0] in known else '[redacted]'
         findings.append(finding('config.schema', 'error', f'Invalid setting: {key} ({error.validator}).',
-            'Check the type and allowed values in docs/CONFIGURATION.md.'))
+            'Check the type and allowed values at https://hyprwhspr.com/docs/.'))
     if raw.get('transcription_backend') in ('local', 'remote', 'amd'):
         findings.append(finding('config.deprecated_backend', 'warning', 'A legacy backend name is present.'))
     if any(f['severity'] == 'error' for f in findings):
         return config, findings, False
     if config['secondary_language'] and not config['secondary_shortcut']:
         findings.append(finding('config.secondary_shortcut', 'warning', 'Secondary language has no shortcut.'))
-    if config['use_hypr_bindings'] and config['grab_keys']:
+    if config['external_bindings'] and config['grab_keys']:
         findings.append(finding('config.keyboard', 'warning', 'Compositor bindings bypass keyboard grabbing.'))
     if normalize_backend(config['transcription_backend']) == 'realtime-ws':
         provider, model = config['websocket_provider'], config['websocket_model']
         models = get_models_for_backend(provider, 'realtime-ws')
+        protocol = None
         if provider != 'custom' and model not in models:
             findings.append(finding('config.realtime_model', 'error', 'Unsupported realtime provider/model combination.'))
         elif provider != 'custom':
             caps = get_realtime_capabilities(provider, model)
+            protocol = protocol_for_provider(provider)
             if config['realtime_mode'] != get_realtime_mode(provider, model):
                 findings.append(finding('config.realtime_mode', 'error', 'Realtime mode does not match the model.'))
-            if config['recording_mode'] == 'continuous' and not caps.get('continuous', False):
+            if (config['recording_mode'] == 'continuous' and not caps.get('continuous', False)
+                    and not protocol.per_recording_session):
                 findings.append(finding('config.realtime_continuous', 'error', 'This model does not support continuous recording.'))
-        elif not config['websocket_url']:
-            findings.append(finding('config.realtime_url', 'error', 'Custom realtime provider requires a WebSocket URL.'))
+        else:
+            if not config['websocket_url']:
+                findings.append(finding('config.realtime_url', 'error', 'Custom realtime provider requires a WebSocket URL.'))
+            protocol = PROTOCOLS.get(config['websocket_protocol'] or 'openai-realtime')
+        if (config['recording_mode'] in ('continuous', 'long_form')
+                and protocol is not None and protocol.per_recording_session):
+            findings.append(finding('config.realtime_continuous', 'error',
+                                    f'{protocol.id} streams one recording at a time; use toggle, push_to_talk or auto.'))
+    if config.get('realtime_live_typing'):
+        conflict = live_typing_conflict(lambda key, default=None: config.get(key, default))
+        if conflict:
+            findings.append(finding('config.live_typing', 'warning', f'Live typing is off: {conflict}.'))
     if not findings:
         findings.append(finding('config.valid', 'info', 'Configuration checks passed.'))
     return config, findings, False
@@ -250,7 +275,12 @@ def build_report():
     if not any(f['severity'] == 'error' for f in findings):
         backend = normalize_backend(config['transcription_backend'])
         report['configured'] = {'backend': backend, 'recording_mode': config['recording_mode']}
-        modules = PLAN_SPECS[plan_key(backend, config['websocket_provider'], None, ValueError)][1]
+        if not is_supported_backend(backend):
+            # A rebuild cannot add this backend's modules; do not probe for them.
+            add('dependency.backend', 'error', f'The Nix package does not include {backend!r}.',
+                f'Set transcription_backend to one of: {", ".join(nix_backends())}.')
+        else:
+            modules = PLAN_SPECS[plan_key(backend, config['websocket_provider'], None, ValueError)][1]
     environment = Path(os.environ['HYPRWHSPR_BACKEND_ENV']) if os.environ.get('HYPRWHSPR_BACKEND_ENV') else DATA_DIR / 'venv'
     interpreter = environment / 'bin' / 'python'
     script = "import importlib.util as u, importlib.metadata as m, json, sys; distributions = m.packages_distributions(); print(json.dumps({'python': list(sys.version_info[:3]), 'modules': {n: u.find_spec(n) is not None for n in sys.argv[1:]}, 'metadata': {n: bool(distributions.get(n)) for n in sys.argv[1:]}}))"
@@ -279,14 +309,17 @@ def build_report():
             add('dependency.' + module, 'info' if available else 'error',
                 module + (': module discoverable' if available else ': module unavailable') +
                 ('; package metadata present.' if metadata else '; package metadata absent.'),
-                None if available else 'Install the selected backend dependencies.')
+                None if available else repair_hint('Install the selected backend dependencies.'))
     except FileNotFoundError:
-        add('dependencies.interpreter', 'error', 'Application virtual environment interpreter is missing.', 'Install the application environment.')
+        add('dependencies.interpreter', 'error',
+            'Packaged Python interpreter is missing.' if is_nix_install()
+            else 'Application virtual environment interpreter is missing.',
+            repair_hint('Install the application environment.'))
     except (subprocess.TimeoutExpired, TimeoutError):
         add('dependencies.probe', 'warning', 'Selected interpreter probe timed out.', 'Retry the report when the system is idle.')
     except (OSError, ValueError, KeyError, TypeError):
         add('dependencies.probe', 'error', 'Selected interpreter could not complete the Python and dependency checks.',
-            'Repair or recreate the application virtual environment.')
+            repair_hint('Repair or recreate the application virtual environment.'))
     try:
         metadata = ROOT / 'release.json'
         if metadata.is_file():
@@ -296,7 +329,10 @@ def build_report():
             output = probes.run(['git', '-C', str(ROOT), 'describe', '--tags', '--abbrev=7'])
             version = output.stdout.strip()
             valid = output.returncode == 0
-        if valid and re.fullmatch(r'v?\d+\.\d+\.\d+(?:-\d+-g[0-9a-f]+)?', version):
+        version_pattern = r'v?\d+\.\d+\.\d+(?:-\d+-g[0-9a-f]+)?'
+        if is_nix_install():
+            version_pattern += r'|0-unstable-(?:[0-9a-f]{7,40}(?:-dirty)?|local)'
+        if valid and re.fullmatch(version_pattern, version):
             report['application_version'] = version
             add('application.version', 'info', 'Application version identified.')
         else:
@@ -319,7 +355,7 @@ def build_report():
     available = {name: bool(shutil.which(name)) for name in names}
     for name, present in available.items():
         add('tool.' + name, 'info' if present else 'warning', name + (': executable available.' if present else ': executable absent.'))
-    if not config.get('use_hypr_bindings'):
+    if not config.get('external_bindings'):
         devices = list(Path('/dev/input').glob('event*'))
         add('permissions.keyboard', 'info' if any(os.access(p, os.R_OK) for p in devices) else 'warning',
             'Keyboard input access available.' if any(os.access(p, os.R_OK) for p in devices) else 'Keyboard input access unavailable; compositor shortcuts may still work.')

@@ -86,6 +86,8 @@ class PushToTalkLockTests(unittest.TestCase):
     def _app(self, recording_mode='push_to_talk', lock_seconds=0.0, lock_absent=False,
              recording=False, mock_stop=True, mock_start=True, mock_cancel=True):
         app = self.main.hyprwhsprApp.__new__(self.main.hyprwhsprApp)
+        app.text_injector = mock.Mock()
+        app.text_injector.stream_busy.return_value = False
         config = mock.Mock()
 
         def get_setting(key, default=None):
@@ -157,6 +159,7 @@ class PushToTalkLockTests(unittest.TestCase):
         app.playback_suppressor = types.SimpleNamespace(is_active=False, restore=mock.Mock())
         app.whisper_manager = types.SimpleNamespace(
             realtime_client_missing=lambda: False,
+            realtime_busy=lambda: False,
             get_realtime_streaming_callback=lambda: None,
             update_realtime_language=mock.Mock(),
             discard_realtime_audio=mock.Mock(),
@@ -324,6 +327,13 @@ class PushToTalkLockTests(unittest.TestCase):
         app._on_shortcut_released()
         self.assertTrue(app.is_recording)
         self.assertTrue(app._ptt_locked)
+
+    def test_start_without_override_restores_configured_language(self):
+        app = self._app(lock_seconds=3.0, recording=False, mock_start=False)
+
+        app._start_recording()
+
+        app.whisper_manager.update_realtime_language.assert_called_once_with(None)
 
     def test_other_modes_unaffected(self):
         for mode in ('toggle', 'continuous', 'auto', 'long_form'):

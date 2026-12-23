@@ -63,8 +63,8 @@ class InterpreterContractTests(unittest.TestCase):
         self.assertEqual(selected, '/usr/bin/python3')
 
     def test_over_new_default_falls_back_to_versioned_system_python(self):
-        available = {'/usr/bin/python3', '/usr/bin/python3.14'}
-        versions = {'/usr/bin/python3': (3, 15), '/usr/bin/python3.14': (3, 14)}
+        available = {'/usr/bin/python3', '/usr/bin/python3.15'}
+        versions = {'/usr/bin/python3': (3, 16), '/usr/bin/python3.15': (3, 15)}
         with (
             mock.patch.object(backend_installer, 'SYSTEM_PYTHON_CANDIDATES',
                               ('/usr/bin/python3',)),
@@ -75,8 +75,8 @@ class InterpreterContractTests(unittest.TestCase):
                               side_effect=lambda path: versions[path]),
         ):
             selected, description = backend_installer._find_compatible_python()
-        self.assertEqual(selected, '/usr/bin/python3.14')
-        self.assertEqual(description, 'Python 3.14')
+        self.assertEqual(selected, '/usr/bin/python3.15')
+        self.assertEqual(description, 'Python 3.15')
 
     def test_install_deps_is_sourceable(self):
         result = subprocess.run(
@@ -99,11 +99,15 @@ class CohereAndModelCommandTests(unittest.TestCase):
                 mock.patch.object(backend_installer, 'run_command', return_value=completed) as run,
             ):
                 self.assertEqual(
-                    backend_installer.download_cohere_transcribe_model('token'),
+                    backend_installer.download_cohere_transcribe_model('2.0-nano'),
                     (True, None),
                 )
         self.assertNotIn('timeout', run.call_args.kwargs)
-        self.assertEqual(run.call_args.kwargs['env']['HF_HUB_DOWNLOAD_TIMEOUT'], '60')
+        env = run.call_args.kwargs['env']
+        self.assertEqual(env['HF_HUB_DOWNLOAD_TIMEOUT'], '60')
+        self.assertEqual((env['HYPRWHSPR_COHERE_REPO'], env['HYPRWHSPR_COHERE_REVISION']),
+                         backend_installer.COHERE_MODELS['2.0-nano'][:2])
+        self.assertIn('tests/*', env['HYPRWHSPR_COHERE_IGNORE'].split(','))
 
     def test_empty_child_diagnostic_falls_back_to_process_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,7 +119,7 @@ class CohereAndModelCommandTests(unittest.TestCase):
                 mock.patch.object(backend_installer, 'VENV_DIR', venv),
                 mock.patch.object(backend_installer, 'run_command', side_effect=failure),
             ):
-                success, diagnostic = backend_installer.download_cohere_transcribe_model()
+                success, diagnostic = backend_installer.download_cohere_transcribe_model('2.0')
         self.assertFalse(success)
         self.assertIn('exit status 137', diagnostic)
 
@@ -125,13 +129,69 @@ class CohereAndModelCommandTests(unittest.TestCase):
             (venv / 'bin').mkdir(parents=True)
             (venv / 'bin' / 'python').touch()
             with (
-                mock.patch.object(models, 'VENV_DIR', venv),
-                mock.patch.object(models, 'get_credential', return_value='token'),
-                mock.patch.object(models, '_download_cohere', return_value=(True, None)),
+                mock.patch.object(models, '_cohere_python', return_value=(venv / 'bin' / 'python', '')),
+                mock.patch.object(models, 'resolve_cohere_install_model', return_value='2.0-nano') as resolve,
+                mock.patch.object(models, '_download_cohere', return_value=(True, None)) as download,
                 mock.patch.object(models, 'set_install_state') as set_state,
             ):
                 self.assertTrue(models.download_cohere_transcribe_model())
-        set_state.assert_called_once_with('completed')
+                self.assertTrue(models.download_cohere_transcribe_model('2.0'))
+                self.assertTrue(models.download_cohere_transcribe_model('auto'))
+                self.assertFalse(models.download_cohere_transcribe_model('03-2026'))
+        self.assertEqual([c.args[0] for c in download.call_args_list], ['2.0-nano', '2.0', '2.0-nano'])
+        # no argument follows the config; an explicit auto overrides it
+        self.assertEqual([c.args[1] for c in resolve.call_args_list], [None, 'auto'])
+        self.assertEqual(set_state.call_count, 3)
+
+    def test_auto_install_model_follows_the_gpu(self):
+        settings = {}
+        config = mock.Mock()
+        config.get_setting.side_effect = lambda key, default=None: settings.get(key, default)
+        for vram, expected, reason in ((0, '2.0-nano', 'no NVIDIA GPU'),
+                                       (4 * 2**30, '2.0-nano', '4 GB NVIDIA GPU'),
+                                       (16 * 2**30, '2.0', '16 GB NVIDIA GPU')):
+            with self.subTest(vram=vram), mock.patch.object(
+                    backend_installer, 'gpu_memory_bytes', return_value=vram):
+                self.assertEqual(backend_installer.choose_cohere_model(config), (expected, reason))
+        with mock.patch.object(backend_installer, 'gpu_memory_bytes', return_value=16 * 2**30) as probe:
+            self.assertEqual(backend_installer.choose_cohere_model(config, '2.0-nano'), ('2.0-nano', ''))
+            settings['cohere_transcribe_device'] = 'cpu'
+            self.assertEqual(backend_installer.choose_cohere_model(config),
+                             ('2.0-nano', 'CPU set in config'))
+        probe.assert_not_called()  # explicit models and forced CPU never probe
+
+    def test_missing_venv_points_to_setup_without_failing_the_install(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(backend_installer, 'VENV_DIR', Path(tmp) / 'absent'), \
+                mock.patch.dict('os.environ', {'HYPRWHSPR_INSTALL_METHOD': 'pacman'}), \
+                mock.patch.object(models, '_download_cohere') as download, \
+                mock.patch.object(models, 'set_install_state') as set_state, \
+                mock.patch.object(models, 'log_error') as error, \
+                mock.patch.object(models, 'log_info') as info:
+            self.assertFalse(models.download_cohere_transcribe_model('2.0'))
+        self.assertIn('Run: hyprwhspr setup', error.call_args.args[0])
+        download.assert_not_called()
+        set_state.assert_not_called()
+        self.assertNotIn('resume', ' '.join(str(c.args) for c in info.call_args_list))
+
+    def test_model_status_flags_a_partial_download(self):
+        from backend_utils import COHERE_MODELS
+        config = mock.Mock()
+        config.get_setting.side_effect = lambda key, default=None: default
+        with tempfile.TemporaryDirectory() as hub, \
+                mock.patch.dict('os.environ', {'HF_HUB_CACHE': hub}), \
+                mock.patch.object(models, 'log_success') as ok, \
+                mock.patch.object(models, 'log_warning') as warn, \
+                mock.patch.object(models, 'log_info'):
+            repo, revision = COHERE_MODELS['2.0'][:2]
+            snapshot = Path(hub) / ('models--' + repo.replace('/', '--')) / 'snapshots' / revision
+            snapshot.mkdir(parents=True)
+            (snapshot / 'model.safetensors').touch()
+            models.cohere_transcribe_model_status(config)
+        ok.assert_not_called()
+        warnings = ' '.join(call.args[0] for call in warn.call_args_list)
+        self.assertIn('incomplete', warnings)
+        self.assertIn('hyprwhspr model download 2.0', warnings)
 
     def test_model_status_absence_is_still_command_success(self):
         config = mock.Mock()
@@ -143,6 +203,30 @@ class CohereAndModelCommandTests(unittest.TestCase):
             self.assertTrue(models.model_command('status'))
         report.assert_called_once_with(config)
 
+    def test_missing_qwen3_runtime_hint_matches_the_install(self):
+        import qwen3_asr_runtime
+        config = mock.Mock()
+        config.get_setting.side_effect = lambda key, default=None: default
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = (
+                ({'HYPRWHSPR_INSTALL_METHOD': 'nix', 'HYPRWHSPR_QWEN3_ASR_RUNTIME': tmp},
+                 'Rebuild the hyprwhspr Nix package'),
+                ({'HYPRWHSPR_INSTALL_METHOD': 'nix'}, 'extraBackends, or install .#hyprwhspr-qwen'),
+                ({}, "Run 'hyprwhspr setup'"),
+            )
+            for env, hint in cases:
+                with (
+                    self.subTest(hint=hint),
+                    mock.patch.dict('os.environ', env, clear=True),
+                    mock.patch.object(qwen3_asr_runtime, 'runtime_installed', return_value=False),
+                    mock.patch.object(qwen3_asr_runtime, 'model_installed', return_value=True),
+                    mock.patch.object(models, 'log_success'),
+                    mock.patch.object(models, 'log_warning'),
+                    mock.patch.object(models, 'log_info') as info,
+                ):
+                    models.qwen3_asr_model_status(config)
+                    self.assertIn(hint, info.call_args_list[0].args[0])
+
     def test_whisper_download_is_not_shadowed_by_parakeet_import(self):
         config = mock.Mock()
         config.get_setting.side_effect = lambda key, default=None: 'cpu' if key == 'transcription_backend' else default
@@ -152,6 +236,26 @@ class CohereAndModelCommandTests(unittest.TestCase):
         ):
             self.assertTrue(models.model_command('download', 'base'))
         download.assert_called_once_with('base')
+
+    def test_unload_and_reload_against_the_unloaded_marker(self):
+        config = mock.Mock()
+        config.get_setting.return_value = 'cohere-transcribe'
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / 'model_unloaded'
+            for marked, action, sends in ((True, 'unload', False),    # already unloaded: nothing to send
+                                          (False, 'unload', True),    # also pins an idle unload
+                                          (True, 'reload', True),
+                                          (False, 'reload', True)):   # an idle unload leaves no marker
+                with self.subTest(marked=marked, action=action):
+                    marker.touch() if marked else marker.unlink(missing_ok=True)
+                    with (
+                        mock.patch.object(models, 'ConfigManager', return_value=config),
+                        mock.patch.object(models, 'MODEL_UNLOADED_FILE', marker),
+                        mock.patch.object(models, '_send_model_control', return_value=True) as send,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertTrue(models.model_command(action))
+                    self.assertEqual(send.called, sends)
 
     def test_invalid_backend_action_fails(self):
         config = mock.Mock()
@@ -181,8 +285,6 @@ class CohereAndModelCommandTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
 
     def test_setup_download_failure_records_failed_and_not_completed(self):
-        credential_module = types.SimpleNamespace(
-            get_credential=mock.Mock(return_value='token'))
         states = []
         with (
             mock.patch.object(backend_installer, 'HYPRWHSPR_ROOT', str(ROOT)),
@@ -194,7 +296,7 @@ class CohereAndModelCommandTests(unittest.TestCase):
                               return_value=(False, 'original download traceback')),
             mock.patch.object(backend_installer, 'set_install_state',
                               side_effect=lambda state, error=None: states.append((state, error))),
-            mock.patch.dict(sys.modules, {'credential_manager': credential_module}),
+            mock.patch.object(backend_installer, 'resolve_cohere_install_model', return_value='2.0-nano'),
         ):
             self.assertFalse(backend_installer.install_backend('cohere-transcribe'))
         self.assertIn(('failed', 'original download traceback'), states)
@@ -227,6 +329,24 @@ class CohereAndModelCommandTests(unittest.TestCase):
 
 
 class InstallationStatusTests(unittest.TestCase):
+    def test_nix_status_ignores_managed_installation_errors(self):
+        output = io.StringIO()
+        with (
+            mock.patch.dict('os.environ', {'HYPRWHSPR_INSTALL_METHOD': 'nix'}),
+            mock.patch.object(status, 'get_install_state', side_effect=AssertionError('stale state')),
+            mock.patch.object(status, 'run_command', return_value=types.SimpleNamespace(returncode=1)),
+            mock.patch.object(status, 'waybar_status'),
+            mock.patch.object(status, '_noctalia_detected', return_value=False),
+            mock.patch.object(status.paths, 'CONFIG_FILE', Path('/does/not/exist')),
+            mock.patch.object(status, 'model_status'),
+            mock.patch.object(status, 'check_permissions'),
+            mock.patch.object(status, 'ConfigManager', side_effect=RuntimeError),
+            contextlib.redirect_stdout(output),
+        ):
+            status.status_command()
+        self.assertIn('Nix-managed', output.getvalue())
+        self.assertNotIn('stale state', output.getvalue())
+
     def test_persisted_diagnostic_appears_in_status(self):
         inactive = types.SimpleNamespace(returncode=1)
         output = io.StringIO()

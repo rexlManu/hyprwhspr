@@ -53,6 +53,11 @@
       "default": null,
       "description": "Optional shortcut to cancel recording and discard audio without transcribing (e.g., 'SUPER+ESCAPE')"
     },
+    "hyprland_cancel_key": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Hyprland only. A key, such as 'escape', that cancels a recording. Bound only while recording. Your own bind on it wins."
+    },
     "recording_mode": {
       "type": "string",
       "enum": ["toggle", "push_to_talk", "auto", "continuous", "long_form"],
@@ -64,10 +69,10 @@
       "default": false,
       "description": "Exclusive keyboard grab. False is safer; true suppresses shortcut from other apps. Disable for compatibility with keyboard remappers (keyd, kmonad)."
     },
-    "use_hypr_bindings": {
+    "external_bindings": {
       "type": "boolean",
       "default": false,
-      "description": "Use Hyprland compositor bindings instead of evdev (disables GlobalShortcuts)"
+      "description": "Disable hyprwhspr's keyboard shortcuts; a compositor or hotkey daemon bound to `hyprwhspr record toggle` drives recording instead. Formerly use_hypr_bindings."
     },
     "selected_device_path": {
       "type": ["string", "null"],
@@ -173,7 +178,10 @@
       "default": [
         "blank audio", "blank", "silence", "no speech",
         "you", "thank you", "thanks for watching", "thank you for watching",
-        "video playback", "music", "music playing", "keyboard clicking"
+        "video playback", "music", "music playing", "keyboard clicking",
+        "merci d'avoir regardé cette vidéo", "merci d’avoir regardé cette vidéo",
+        "sous-titrage société radio-canada", "sous-titrage société radio canada",
+        "sous-titrage : société radio-canada", "sous-titrage: société radio-canada"
       ],
       "description": "Stock phrases Whisper emits for non-speech audio; matching transcriptions are discarded instead of pasted"
     },
@@ -181,7 +189,7 @@
       "type": ["boolean", "string"],
       "enum": [true, false, "auto"],
       "default": "auto",
-      "description": "Append a space after each transcription: true always, false never, 'auto' skips it when the text ends in a CJK character"
+      "description": "Append a space after each transcription: true on, false off, 'auto' skips it when the text ends in a CJK character. A final spoken line break never gets a trailing space."
     },
     "whisper_prompt": {
       "type": "string",
@@ -211,15 +219,53 @@
       "default": 5,
       "description": "Number of candidate sequences tracked during beam search (beam_search only). Higher is more accurate but slower."
     },
+    "llm_cleanup_url": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "OpenAI-compatible endpoint that cleans each dictation, such as http://localhost:4000/v1. Off until this and llm_cleanup_model are set."
+    },
+    "llm_cleanup_model": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Model the cleanup endpoint runs. Pick a fast one. The paste waits for it."
+    },
+    "llm_cleanup_api_key_file": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "File holding the cleanup endpoint's API key. Omit for keyless endpoints."
+    },
+    "llm_cleanup_timeout": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 2.5,
+      "description": "Seconds to wait for the cleanup. Past this, the raw text pastes."
+    },
+    "llm_cleanup_temperature": {
+      "type": ["number", "null"],
+      "default": 0,
+      "description": "Sampling temperature for the cleanup. null for models that pick their own."
+    },
+    "llm_cleanup_reasoning_effort": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Sent as reasoning_effort. 'none' makes reasoning models answer faster."
+    },
     "post_transcription_hook": {
       "type": ["string", "null"],
       "default": null,
-      "description": "Shell command run after preprocessing, before paste. Stdin receives the transcription; non-empty stdout replaces it. Empty stdout preserves the original text. Exit status 77 intentionally consumes the transcription and skips paste. Env vars HYPRWHSPR_MODEL and HYPRWHSPR_BACKEND are set. Subject to a 5s timeout; other errors pass through the original text."
+      "description": "Shell command run after preprocessing, before paste. Stdin receives the transcription; non-empty stdout replaces it. Empty stdout preserves the original text. Exit status 77 intentionally consumes the transcription and skips paste. Env vars HYPRWHSPR_MODEL and HYPRWHSPR_BACKEND are set. Subject to post_transcription_hook_timeout; other errors pass through the original text."
+    },
+    "post_transcription_hook_timeout": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 5.0,
+      "description": "Timeout in seconds for post_transcription_hook. Must be positive. On timeout the original transcription is preserved. Increase for slower transforms such as local LLM cleanup."
     },
     "clipboard_behavior": {
-      "type": "boolean",
-      "default": false,
-      "description": "True = clear clipboard after delay, false = keep clipboard contents"
+      "type": "string",
+      "enum": ["restore", "keep", "clear"],
+      "default": "restore",
+      "description": "After a paste: 'restore' puts back what you had copied, 'keep' leaves the dictation, 'clear' empties the clipboard"
     },
     "clipboard_settle_delay": {
       "type": "number",
@@ -231,13 +277,19 @@
       "type": "number",
       "minimum": 0,
       "default": 5.0,
-      "description": "Seconds to wait before clearing clipboard (only used if clipboard_behavior is true)"
+      "description": "Seconds after a paste before the clipboard is restored or cleared"
     },
     "paste_mode": {
       "type": ["string", "null"],
       "enum": ["super", "ctrl_shift", "ctrl", "alt", null],
       "default": null,
       "description": "Paste key combination, or null to auto-detect from the focused application."
+    },
+    "hyprland_paste_backend": {
+      "type": "string",
+      "enum": ["auto", "ydotool"],
+      "default": "auto",
+      "description": "Hyprland paste and auto-submit backend. auto uses native dispatch with fallbacks; ydotool uses only ydotool and reports failures without fallback. Ignored on other desktops."
     },
     "paste_keycode_wev": {
       "type": ["integer", "null"],
@@ -252,7 +304,7 @@
     "ydotool_modifier_overrides": {
       "type": "object",
       "default": {},
-      "description": "Physical key overrides for logical modifiers sent by the ydotool fallback. Named keys are recommended; positive Linux evdev keycodes are accepted for advanced configurations.",
+      "description": "Physical key overrides for logical modifiers sent by ydotool, whether selected explicitly or used as a fallback. Named keys are recommended; positive Linux evdev keycodes are accepted for advanced configurations.",
       "properties": {
         "ctrl": { "$ref": "#/$defs/ydotoolModifierKey" },
         "control": { "$ref": "#/$defs/ydotoolModifierKey" },
@@ -318,7 +370,7 @@
     },
     "qwen3_asr_model": {
       "type": "string",
-      "enum": ["1.7b-q8_0", "0.6b-q8_0"],
+      "enum": ["1.7b-q8_0", "0.6b-q8_0", "oruk-fourier-2b"],
       "default": "1.7b-q8_0",
       "description": "Qwen3-ASR GGUF decoder/projector pair"
     },
@@ -335,15 +387,34 @@
       "default": 180,
       "description": "Qwen3-ASR sidecar request timeout in seconds"
     },
+    "qwen3_asr_ctx_size": {
+      "type": ["integer", "null"],
+      "minimum": 512,
+      "maximum": 65536,
+      "default": 8192,
+      "description": "Qwen3-ASR llama-server context size in tokens; null keeps llama.cpp's default (32000). The KV cache (~112 KiB/token for the 1.7B model) scales with this"
+    },
     "rest_endpoint_url": {
       "type": ["string", "null"],
       "default": null,
       "description": "Full HTTP or HTTPS URL for remote transcription endpoint"
     },
+    "rest_fallback_endpoint_urls": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "format": "uri",
+        "pattern": "^https?://",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Ordered mirror URLs of rest_endpoint_url, tried when an endpoint is unreachable or returns HTTP 429/5xx"
+    },
     "rest_api_provider": {
       "type": ["string", "null"],
       "default": null,
-      "description": "Provider identifier for credential lookup (e.g., 'openai', 'groq', 'custom')"
+      "description": "Provider identifier for credential lookup (e.g., 'openai', 'groq', 'elevenlabs', 'custom'). ElevenLabs gets its key in xi-api-key and its language as language_code. AssemblyAI uses the API key directly in Authorization and sends language and rest_body in one JSON config part"
     },
     "rest_api_key": {
       "type": ["string", "null"],
@@ -361,7 +432,7 @@
     "rest_body": {
       "type": "object",
       "default": {},
-      "description": "Additional body fields for remote transcription"
+      "description": "Additional body fields for remote transcription. Values are scalars or arrays of scalars; an array is sent as one repeated form field per item (e.g. ElevenLabs keyterms)"
     },
     "rest_timeout": {
       "type": "integer",
@@ -372,7 +443,7 @@
     "rest_audio_format": {
       "type": "string",
       "default": "wav",
-      "description": "Audio format for remote transcription (e.g., 'wav', 'mp3')"
+      "description": "Unused; REST uploads are always 16-bit WAV"
     },
     "websocket_provider": {
       "type": ["string", "null"],
@@ -388,6 +459,41 @@
       "type": ["string", "null"],
       "default": null,
       "description": "Explicit WebSocket URL (auto-derived from provider if null)"
+    },
+    "websocket_protocol": {
+      "type": ["string", "null"],
+      "enum": ["openai-realtime", "phonon", "gemini-live", "elevenlabs", "deepgram", null],
+      "default": null,
+      "description": "Custom server protocol. null = openai-realtime."
+    },
+    "websocket_sample_rate": {
+      "type": ["integer", "null"],
+      "minimum": 8000,
+      "maximum": 96000,
+      "default": null,
+      "description": "Custom server audio rate. null = protocol default."
+    },
+    "websocket_session_format": {
+      "type": ["string", "null"],
+      "enum": ["nested", "flat", null],
+      "default": null,
+      "description": "Custom openai-realtime session shape. flat for older servers (NeMo-Speech.cpp); transcribe only."
+    },
+    "realtime_live_typing": {
+      "type": "boolean",
+      "default": false,
+      "description": "Experimental: type words while you speak. Needs an append_only model."
+    },
+    "elevenlabs_no_verbatim": {
+      "type": "boolean",
+      "default": false,
+      "description": "ElevenLabs realtime: Scribe drops fillers and false starts."
+    },
+    "websocket_live_text": {
+      "type": ["string", "null"],
+      "enum": ["none", "revisable", "append_only", null],
+      "default": null,
+      "description": "Custom server live text. revisable: OSD preview. append_only: words never change; enables live typing."
     },
     "realtime_timeout": {
       "type": "integer",
@@ -411,13 +517,20 @@
       "type": "string",
       "enum": ["transcription", "realtime"],
       "default": "transcription",
-      "description": "Session type for transcribe mode; use realtime for proxies requiring a full Realtime session"
+      "description": "Transcribe-mode session type; 'realtime' for proxies that demand it"
     },
     "realtime_transcription_delay": {
       "type": "string",
       "enum": ["minimal", "low", "medium", "high", "xhigh"],
       "default": "low",
       "description": "Latency/accuracy delay setting for OpenAI continuous transcription models"
+    },
+    "realtime_transcription_languages": {
+      "type": ["array", "null"],
+      "items": {"type": "string", "pattern": "\\S"},
+      "minItems": 1,
+      "default": null,
+      "description": "Expected input languages for GPT Transcribe and GPT Live Transcribe; codes are trimmed, lowercased and deduplicated. Explicit language or secondary shortcut language takes precedence. null keeps auto-detection."
     },
     "realtime_conversation_history": {
       "type": "string",
@@ -429,6 +542,17 @@
       "type": "boolean",
       "default": false,
       "description": "Enable native Silero VAD for the pywhispercpp backend (strips silence, reduces hallucination loops). Auto-downloads the ~1MB ggml-silero VAD model on first use."
+    },
+    "model_idle_unload_minutes": {
+      "type": "number",
+      "minimum": 0,
+      "default": 0,
+      "description": "Unload a local model after this many idle minutes to free VRAM or RAM. 0 (default) = never. The next recording loads it again while it records."
+    },
+    "model_load_on_startup": {
+      "type": "boolean",
+      "default": true,
+      "description": "Load a local model when the service starts. false waits for the first recording, which loads it while you speak."
     },
     "onnx_asr_model": {
       "type": "string",
@@ -452,6 +576,12 @@
       "default": 30,
       "description": "Minimum recording duration in seconds before ONNX ASR routes audio through VAD"
     },
+    "onnx_asr_vad_batch_size": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "VAD segments transcribed per inference. Higher values can be faster on long GPU recordings and hold more memory."
+    },
     "faster_whisper_model": {
       "type": "string",
       "default": "base",
@@ -467,12 +597,24 @@
       "type": "string",
       "enum": ["auto", "int8", "float16", "int8_float16", "float32"],
       "default": "auto",
-      "description": "'auto' uses int8 on CUDA, float32 on CPU. Set to 'int8' explicitly on CPU for faster inference at some accuracy cost."
+      "description": "'auto' uses int8 on CUDA and CPU. float16 (CUDA) or float32 trade memory for precision."
     },
     "faster_whisper_vad_filter": {
       "type": "boolean",
       "default": true,
       "description": "Enable built-in Silero VAD to strip silence and reduce hallucination loops"
+    },
+    "cohere_transcribe_model": {
+      "type": "string",
+      "enum": ["auto", "2.0-nano", "2.0"],
+      "default": "auto",
+      "description": "Cohere Transcribe model. 'auto' runs Nano on CPU and 2.0 on a GPU with at least 6 GB."
+    },
+    "cohere_transcribe_mode": {
+      "type": "string",
+      "enum": ["clean", "verbatim"],
+      "default": "clean",
+      "description": "Cohere Transcribe output. 'clean' drops fillers and repetitions; 'verbatim' keeps them."
     },
     "cohere_transcribe_device": {
       "type": "string",
@@ -485,11 +627,6 @@
       "enum": ["float16", "bfloat16", "float32"],
       "default": "bfloat16",
       "description": "Compute dtype for Cohere Transcribe. GPU runs bfloat16 (the model's native precision); true float16 is not usable as it overflows the attention mask, so a 'float16' setting is treated as bfloat16. 'float32' forces full precision and is used on CPU."
-    },
-    "cohere_transcribe_compile": {
-      "type": "boolean",
-      "default": false,
-      "description": "Enable torch.compile for Cohere Transcribe (faster throughput; adds warmup on first call)."
     },
     "audio_feedback": {
       "type": "boolean",
@@ -550,6 +687,11 @@
       "default": "waveform",
       "description": "Visualization style for the mic OSD overlay. 'waveform' shows the full themed waveform with transcript preview, 'vu_meter' a VU meter, and 'pill' a compact monochrome status pill with optional live transcript. Restart the service after changing."
     },
+    "tray_icon_enabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "Show a system tray icon (StatusNotifierItem) while the service runs, with its state and a menu to record, load or unload the model, and restart or stop the service. Works in any standard tray (KDE Plasma, XFCE, Waybar's tray, Quickshell shells); GNOME needs the AppIndicator extension. Restart the service after changing."
+    },
     "mic_osd_pill_transcript_enabled": {
       "type": "boolean",
       "default": false,
@@ -569,11 +711,17 @@
       "default": 1400,
       "description": "Hide the preview after this many idle milliseconds. 0 disables the timeout."
     },
+    "notification_level": {
+      "type": "string",
+      "enum": ["all", "action_required", "off"],
+      "default": "all",
+      "description": "Which desktop alerts are sent. 'all' adds model loading/unloading and recovery retries to problems and command results; successful first recovery attempts stay quiet. 'action_required' keeps problems and command results only. 'off' disables service and Waybar click alerts; logs remain available. Recording status is separate: see mic_osd_enabled."
+    },
     "notification_timeout_ms": {
       "type": "integer",
       "minimum": 0,
       "default": 5000,
-      "description": "How long non-critical desktop notifications stay on screen, in milliseconds. These are also marked transient so they never pile up in the notification center. Critical errors ignore this and persist until dismissed. Note: GNOME Shell ignores notification timeouts and uses its own banner duration."
+      "description": "Requested duration of temporary desktop alerts in milliseconds (default 5000). Alerts are explicitly closed after at least 4000 ms; 0 does not make them permanent. Retained errors ignore this setting. Recording status has its own lifecycle. The desktop may use its own banner duration."
     },
     "mute_detection": {
       "type": "boolean",
@@ -639,7 +787,7 @@
       "minimum": 0,
       "maximum": 30,
       "default": 0,
-      "description": "Auto-stop recording after this many seconds of silence in toggle/auto modes. 0 (default) = disabled. The timer only arms after speech is detected, so it won't fire while you compose your first sentence."
+      "description": "Auto-stop recording after this many seconds of silence in toggle/auto/continuous modes. 0 (default) = disabled. The timer only arms after speech is detected, so it won't fire while you compose your first sentence."
     },
     "push_to_talk_lock_seconds": {
       "type": "number",

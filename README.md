@@ -3,15 +3,15 @@
 </h1>
 
 <p align="center">
-    <b>Native speech-to-text for Linux</b> - Fast, accurate, private and hackable system-wide dictation
+    <b>Native speech-to-text for Linux</b> - System-wide dictation on Wayland and X11
 </p>
 
 <p align="center">
-    instant performance | Cohere / Parakeet / Whisper / Qwen3-ASR / ElevenLabs / REST API | stylish visuals
+    Top local models · Sublime performance · Feature rich · Realtime Cloud APIs · 💝 HACK IT 💝
 </p>
 
  <p align="center">
-    <i>Supports Arch, Debian, Ubuntu, Fedora, openSUSE and more</i>
+    <i>Supports NixOS, Arch, Debian, Ubuntu, Fedora, openSUSE and more</i>
  </p>
 
  <p align="center">
@@ -22,25 +22,22 @@ https://github.com/user-attachments/assets/4c223e85-2916-494f-b7b1-766ce1bdc991
 
 ---
 
-- **Built for Linux** - Native AUR package for Arch, or use Debian/Ubuntu/Fedora/openSUSE
-- **Very fast defaults** - Nearly instant and accurate performance via in-memory models
-- **Offline and private** - Transcription never leaves your machine. Cloud APIs are fully optional. 
-- **Latest models** - Cohere Transcribe? Orukeet? Parakeet TDT V3? Qwen3-ASR? Latest and greatest
-- **GPU memory efficient** - Limit or zero memory usage easily, more for other local models
-- **onnx-asr for wild CPU speeds** - No GPU? Optimized for great speed on any hardware
-- **Strong CJK** - Qwen3-ASR for Chinese, Japanese and Korean
-- **Translation** - Translate non-English to English with a single config
-- **REST API or websockets** - Secure, fast wires to top clouds like Gemini, ElevenLabs
-- **Themed visualizer** - Visualizes your voice, will automatch Omarchy and Noctalia themes
-- **Word overrides and prompts** - Custom hot keys, common words, and more
-- **Multi-lingual** - Great performance in many languages
-- **Long form mode with saving** - Pause, think, resume, pause: submit... Bam!
-- **Auto-paste anywhere** - Instant paste into any active buffer, or even auto enter (optional)
-- **Audio ducking 🦆** - Reduces or pauses other audio on record (optional)
-
----
-
-**Why hyprwhspr?** There are a lotta dictation apps. This one is built ground-up for performance and stability: your hardware will auto-optimize to the **best possible accuracy and speed**. Actively maintained, at the leading edge, fully featured, strictly offline unless you use an API, and works on both Wayland and X11.
+- **Built for Linux** — Arch, Debian, Ubuntu, Fedora, openSUSE and NixOS.
+- **Wayland and X11** — Hyprland, Niri, Sway, GNOME, KDE Plasma, XFCE and more.
+- **Fast defaults** — Models stay loaded between recordings.
+- **Offline and private** — Local transcription stays on your machine. Cloud is optional.
+- **Best Local models 💎** — Cohere Transcribe 2, Parakeet TDT V3, Orukeet, Whisper and Qwen3-ASR.
+- **CPU or GPU** — Cohere Transcribe 2.0 Nano for CPU dictation; CUDA/Vulkan/NVIDIA where supported.
+- **Free up GPU memory** — Unload models on demand or when idle.
+- **Multilingual** — Many languages, including Qwen3-ASR for Chinese, Japanese and Korean.
+- **Translation** — Translate speech to English with a compatible Whisper model.
+- **REST and WebSockets** — Cloud or your own server; optional preview and experimental live typing.
+- **Themed visualizer ✨** — Choices! Match Omarchy or Noctalia, with optional status-bar controls.
+- **Word overrides and prompts** — Tune vocabulary, replace words and remove fillers.
+- **Five recording modes** — Toggle, push-to-talk, auto, continuous and long-form with pause and save.
+- **Auto-paste** — Text in the focused app, with per-app rules and optional auto-submit.
+- **Audio ducking 🦆** — Lower or pause other audio while recording.
+- **Files and scripts** — Transcribe WAV or MP3 files, or send dictation through your own tools.
 
 ---
 
@@ -48,13 +45,14 @@ https://github.com/user-attachments/assets/4c223e85-2916-494f-b7b1-766ce1bdc991
 
 ### Prerequisites
 
-- **Linux** with systemd (Arch, Debian, Ubuntu, Fedora, openSUSE, etc.)
-- **Python 3.11-3.14**
+- **Linux** with systemd (Arch, Debian, Ubuntu, Fedora, openSUSE, NixOS etc.)
+- **Python 3.11-3.15**
 - **Wayland or X11 session** (GNOME, KDE Plasma, Sway, Hyprland, Niri, etc.).
 - **Clipboard/window tools:**
     - `wl-clipboard` and `wtype` on Wayland
+    - `xdotool` as a fallback for Sway XWayland apps like Steam and Wine
     - `python-pyperclip`, `xclip`, `xdotool`, and `xprop` on X11 (installed by the dependency script)
-- **Waybar or Noctalia** (optional, for status bar)
+- **[Waybar](docs/integrations/WAYBAR.md), [Noctalia](docs/integrations/NOCTALIA.md), or [Quickshell](docs/integrations/QUICKSHELL.md)** (optional, for status bar)
 - **gtk4 + PyCairo** (optional, for visualizer)
 - **NVIDIA GPU** (optional, for CUDA acceleration)
 - **AMD/Intel GPU / APU** (optional, for Vulkan acceleration)
@@ -63,20 +61,14 @@ https://github.com/user-attachments/assets/4c223e85-2916-494f-b7b1-766ce1bdc991
 
 #### Arch Linux
 
-On the AUR:
+Install from the AUR:
 
 ```bash
-# Install for stable
+# Stable
 yay -S hyprwhspr
 
-# Or install for bleeding edge
+# Or bleeding edge
 yay -S hyprwhspr-git
-```
-
-Then run the interactive setup:
-
-```bash
-hyprwhspr setup
 ```
 
 #### Ubuntu, Debian, Fedora, openSUSE
@@ -85,7 +77,7 @@ hyprwhspr setup
 curl -fsSL https://hyprwhspr.com/install.sh | bash
 ```
 
-Installs dependencies, clones to `~/.local/share/hyprwhspr/src`, and walks you through setup.
+Installs dependencies and the latest release, then walks you through setup.
 
 <details>
 <summary>Manual install</summary>
@@ -104,29 +96,48 @@ cd hyprwhspr
 
 </details>
 
-**Setup then walks you through:**
+#### Nix and NixOS (beta)
 
-1. ✅ Configure transcription backend (Cohere Transcribe, Parakeet TDT V3, Whisper, Qwen3-ASR, REST API, or Realtime WebSocket)
-2. ✅ Download models
-3. ✅ Configure themed visualizer for maximum coolness (optional)
-4. ✅ Configure bar integration for your shell -- Waybar or Noctalia (optional)
-5. ✅ Set up systemd user services 
-6. ✅ Set up permissions
-7. ✅ Validate installation
+Use the [Nix flake and NixOS module](docs/integrations/NIX.md) for x86_64 Linux with Cohere Transcribe 2.0 Nano on CPU.
+
+### Setup
+
+Choose your backend and desktop integrations. 
+
+If the installer hasn't already walked you through setup, run:
+
+```bash
+# choose your options
+hyprwhspr setup
+
+# OR use Cohere with automatic model selection
+hyprwhspr setup auto
+```
+
+`hyprwhspr setup auto` installs either: 
+
+* Cohere Transcribe 2.0: Nano for CPU dictation
+* The full model if it detects a NVIDIA card with at least 6 GB of total VRAM
+
+> See [Cohere Transcribe](docs/backends/COHERE_TRANSCRIBE.md) for model and memory details.
+
+Nix starts new configurations with Nano on CPU.  
+
+> See [Nix setup](docs/integrations/NIX.md#first-run) for migration and the explicit full 2.0 CPU option.
 
 ### First use
 
-> Ensure your microphone of choice is available in audio settings!
+Select your microphone in your desktop’s audio settings, then focus the app you want to dictate into.
 
-1. **Log out and back in** (for group permissions)
-2. **Press `Super+Alt+D`** to start dictation - _beep!_
+1. **Log out and back in** if setup asked you to
+2. **Press `Super+Alt+D`** to start recording
 3. **Speak naturally**
-4. **Press `Super+Alt+D`** again to stop dictation - _boop!_
-5. **Bam!** Text appears in active buffer!
+4. **Press `Super+Alt+D`** again to transcribe
+5. Text appears in the focused app
 
-> **What you'll see while recording:** on layer-shell compositors (Hyprland, Sway, niri, KDE) the animated mic OSD overlay -- on Noctalia / Omarchy it auto-matches your live shell theme; on GNOME/Mutter you may need to make additional changes. See [Themed visualizer](docs/CONFIGURATION.md#themed-visualizer) for details.
+> **Recording indicator:** when enabled and its dependencies are available, supported desktops show an overlay or a status notification. Noctalia / Omarchy can match the overlay to your shell theme. See [Themed visualizer](docs/usage/FEEDBACK.md#themed-visualizer) for details.
 
-Any snags, please [create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose).
+Need help? [Create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose).
 
 ### Updating
 
@@ -134,17 +145,18 @@ Any snags, please [create an issue](https://github.com/goodroot/hyprwhspr/issues
 # Arch: update via your AUR helper
 yay -Syu hyprwhspr
 
-# Managed release installs
+# Installed with install.sh
 hyprwhspr update
-
-# Legacy bootstrap installs: re-run the installer
-curl -fsSL https://hyprwhspr.com/install.sh | bash
-
-# Either way, setup is idempotent if you need to re-run it
-hyprwhspr setup
 ```
 
-Managed release rollout and recovery: [installation guide](docs/MANAGED_INSTALLATION.md).
+For an old git-clone install, re-run the installer once to move to managed releases:
+
+```bash
+curl -fsSL https://hyprwhspr.com/install.sh | bash
+```
+
+See the [installation guide](docs/MANAGED_INSTALLATION.md) for managed release
+updates and recovery, or the [Nix guide](docs/integrations/NIX.md) for Nix updates.
 
 ### CLI commands
 
@@ -168,34 +180,49 @@ Managed release rollout and recovery: [installation guide](docs/MANAGED_INSTALLA
 
 ## Documentation
 
-For full configuration and customization, see the **[Configuration guide](docs/CONFIGURATION.md)**.
+All of it at **[hyprwhspr.com/docs](https://hyprwhspr.com/docs/)**, or here:
 
-- [Minimal configuration](docs/CONFIGURATION.md#minimal-configuration)
-- [Recording modes](docs/CONFIGURATION.md#recording-modes) -- toggle, push-to-talk, auto, long-form
-- [Custom hotkeys](docs/CONFIGURATION.md#custom-hotkeys) -- key support, secondary shortcuts, Hyprland bindings
-- [Backends](docs/CONFIGURATION.md#backends) -- Cohere Transcribe, Parakeet, Whisper, Qwen3-ASR, REST API, Realtime WebSocket
-- [GPU resource management](docs/CONFIGURATION.md#gpu-resource-management) -- unload/reload model to free VRAM
-- [Audio and visual feedback](docs/CONFIGURATION.md#audio-and-visual-feedback) -- visualizer, audio feedback, ducking
-- [Text processing](docs/CONFIGURATION.md#text-processing) -- word overrides, filler words, symbol replacements
-- [Paste and clipboard behavior](docs/CONFIGURATION.md#paste-and-clipboard-behavior) -- paste mode, per-app paste keys, non-QWERTY, auto-submit
-- [Integrations](docs/CONFIGURATION.md#integrations) -- Waybar, Noctalia, Hyprland bindings, external hotkey systems
-- [Troubleshooting](docs/CONFIGURATION.md#troubleshooting)
+- [Configuration](docs/CONFIGURATION.md) -- the config file, validation, minimal setup
+- [Recording modes](docs/usage/RECORDING_MODES.md) · [Hotkeys](docs/usage/HOTKEYS.md) · [Paste](docs/usage/PASTE.md) · [Text processing](docs/usage/TEXT_PROCESSING.md) · [Feedback](docs/usage/FEEDBACK.md)
+- [Backends](docs/backends/OVERVIEW.md) · [Memory](docs/backends/MEMORY.md) -- which model, and freeing it
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 ## Getting help
 
 - **Check logs**: `journalctl --user -u hyprwhspr.service`
-- **[Troubleshooting](docs/CONFIGURATION.md#troubleshooting)** covers common issues
+- **[Troubleshooting](docs/TROUBLESHOOTING.md)** covers common issues
 - **Still stuck?** [Create an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose) - logs helpful!
-
-## License
-
-MIT License - see [LICENSE](LICENSE) file.
 
 ## Contributing
 
-Start with an issue - happy to help! Pull requests best begin there too.
+Have a bug report or an idea? 
 
-Upvotes on the AUR and/or GitHub stars are also a nice way to show appreciation.
+[Start an issue](https://github.com/goodroot/hyprwhspr/issues/new/choose) before a PR so we can agree on the approach.
+
+GitHub stars and AUR votes help others find the project, too!
+
+### Development setup
+
+Install the system dependencies (see the manual install above) and [configure Parakeet and its model](docs/backends/PARAKEET.md) for this example.
+
+Stop the installed service before running your checkout: `systemctl --user stop hyprwhspr.service`.
+
+```bash
+git clone <your-fork>
+cd hyprwhspr
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install -r requirements-onnx-asr.txt
+./bin/hyprwhspr
+```
+
+An activated venv inside the checkout runs both the app and CLI. 
+
+Use the requirements file for your backend if you choose a different model.
+
+## License
+
+[MIT](LICENSE).
 
 ---
 

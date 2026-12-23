@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Optional
 
@@ -31,16 +32,23 @@ except ImportError:
     from paths import CONFIG_FILE
 
 try:
-    from ..backend_utils import (BACKEND_DISPLAY_NAMES, BACKEND_SUMMARIES,
+    from ..backend_utils import (BACKEND_DISPLAY_NAMES, BACKEND_SUMMARIES, COHERE_MODELS,
                                  LOCAL_INSTALL_BACKENDS, normalize_backend)
 except ImportError:
-    from backend_utils import (BACKEND_DISPLAY_NAMES, BACKEND_SUMMARIES,
+    from backend_utils import (BACKEND_DISPLAY_NAMES, BACKEND_SUMMARIES, COHERE_MODELS,
                                LOCAL_INSTALL_BACKENDS, normalize_backend)
 
 try:
-    from ..backend_installer import install_backend, VENV_DIR
+    from ..backend_installer import (install_backend, VENV_DIR, choose_cohere_model,
+                                     dependencies_changed_since_setup)
 except ImportError:
-    from backend_installer import install_backend, VENV_DIR
+    from backend_installer import (install_backend, VENV_DIR, choose_cohere_model,
+                                   dependencies_changed_since_setup)
+
+try:
+    from ..qwen3_asr_runtime import DEFAULT_MODEL as DEFAULT_QWEN_MODEL
+except ImportError:
+    from qwen3_asr_runtime import DEFAULT_MODEL as DEFAULT_QWEN_MODEL
 
 try:
     from ..provider_registry import (
@@ -52,6 +60,11 @@ except ImportError:
         PROVIDERS, get_provider, list_providers, get_model_config,
         validate_api_key, get_models_for_backend, get_realtime_mode
     )
+
+try:
+    from ..realtime_protocols import resolve_protocol
+except ImportError:
+    from realtime_protocols import resolve_protocol
 
 try:
     from ..credential_manager import save_credential, get_credential, mask_api_key
@@ -69,23 +82,22 @@ except ImportError:
         run_command, run_sudo_command
     )
 
-from ._shared import (HYPRWHSPR_ROOT, SERVICE_NAME, USER_HOME,
+from ._shared import (HYPRWHSPR_ROOT, USER_HOME,
                       _check_mise_active, _check_python_compatibility,
                       _accessibility_bridge_enabled,
                       _is_gnome_or_mutter_session, _is_kde_plasma_session,
                       _is_x11_session)
+from .bindings import LABELS as COMPOSITOR_LABELS, detect_compositor, setup_compositor_binding
 from .config import setup_config
-from .install import _setup_hyprland_bindings
+from .install import _hypr_config_dir, _hyprland_uses_lua, _setup_hyprland_bindings
 from .keyboard import _run_keyboard_selection
-from .maintenance import (_cleanup_backend, _detect_current_backend,
-                          validate_command)
+from .maintenance import _cleanup_backend, _detect_current_backend
 from .mic_osd import (_check_mic_osd_availability, mic_osd_enable,
                       mic_osd_disable)
 from .models import (MULTILINGUAL_MODELS, ENGLISH_ONLY_MODELS,
-                     FASTER_WHISPER_MODELS, download_model,
-                     download_faster_whisper_model)
+                     FASTER_WHISPER_MODELS)
 from .noctalia import _noctalia_detected, setup_noctalia
-from .systemd import setup_systemd, systemd_restart, _is_running_manually
+from .setup_finish import Remaining, ensure_model, start_service, validate, report, shortcut_label
 from .waybar import setup_waybar
 
 
@@ -107,6 +119,17 @@ def _bool_default(cfg: dict, key: str, fallback: bool) -> bool:
     """Default for a Confirm prompt: the stored bool, else `fallback`."""
     val = cfg.get(key, fallback)
     return val if isinstance(val, bool) else fallback
+
+
+def _prompt_tray_icon(cfg: dict, bar_chosen: bool, express: bool = False) -> Optional[bool]:
+    """Offer the tray icon when no bar integration was chosen; None leaves it as is."""
+    if bar_chosen:
+        return None
+    if express:
+        return _bool_default(cfg, 'tray_icon_enabled', True)
+    print("\nA tray icon shows state and a record/model menu in any system tray")
+    print("(KDE, XFCE, Waybar's tray, GNOME with AppIndicator).")
+    return Confirm.ask("Show a system tray icon?", default=_bool_default(cfg, 'tray_icon_enabled', True))
 
 
 def _atspi_package_hint() -> str:
@@ -259,6 +282,49 @@ def _prompt_parakeet_selection(existing_cfg, current_backend):
     return backend, model
 
 
+_COHERE_OPTIONS = (
+    ('2.0-nano', f"2.0 Nano    {COHERE_MODELS['2.0-nano'][3]} · fast"),
+    ('2.0', f"2.0         {COHERE_MODELS['2.0'][3]} · most accurate"),
+)
+
+
+def _cohere_auto_pick(cfg):
+    """(model, reason) that auto resolves to on this machine."""
+    settings = types.SimpleNamespace(get_setting=lambda key, default=None: (cfg or {}).get(key, default))
+    return choose_cohere_model(settings, 'auto')
+
+
+def _prompt_cohere_selection(existing_cfg):
+    """Cohere model menu. Returns (backend, model setting)."""
+    current = _configured_model('cohere-transcribe', existing_cfg)
+    pick, reason = _cohere_auto_pick(existing_cfg)
+    options = (('auto', f"Auto        {COHERE_MODELS[pick][2]} here · {reason}"),) + _COHERE_OPTIONS
+    keys = [key for key, _ in options]
+    for i, (_, label) in enumerate(options, 1):
+        print(f"  [{i}] {label}")
+    choice = Prompt.ask("Select Cohere model", choices=[str(i) for i in range(1, len(keys) + 1)],
+                        default=_choice_default(current, keys, '1'))
+    return 'cohere-transcribe', keys[int(choice) - 1]
+
+
+def _cohere_summary(setting, cfg=None):
+    if setting in COHERE_MODELS:
+        _, _, label, size = COHERE_MODELS[setting]
+        return f"Cohere {label} ({size})"
+    pick, reason = _cohere_auto_pick(cfg)
+    return f"Cohere auto · {COHERE_MODELS[pick][2]} · {reason}"
+
+
+def _configured_model(backend, cfg):
+    """The model setting a backend's sub-menu edits, or None."""
+    cfg = cfg or {}
+    if backend == 'onnx-asr':
+        return resolve_model(cfg)[0]
+    if backend == 'cohere-transcribe':
+        return cfg.get('cohere_transcribe_model') or 'auto'
+    return None
+
+
 def _resolve_whisper_engine(current_backend):
     """Keep an installed Whisper engine; else faster-whisper, or whisper.cpp for AMD/Intel."""
     if current_backend in _WHISPER_BACKENDS:
@@ -272,7 +338,7 @@ def _resolve_whisper_engine(current_backend):
 
 
 def _prompt_backend_selection(existing_cfg: Optional[dict] = None):
-    """Prompt for a backend. Returns (backend, cleanup_venv, wants_reinstall, onnx_model)."""
+    """Prompt for a backend. Returns (backend, cleanup_venv, wants_reinstall, model_choice)."""
     current_backend = _detect_current_backend(existing_cfg)
 
     print("\n" + "="*60)
@@ -285,13 +351,13 @@ def _prompt_backend_selection(existing_cfg: Optional[dict] = None):
         print("\nNo backend currently configured.")
 
     print("\nLocal:")
-    print("  [1] Parakeet     fast · CPU/GPU · 25 European languages")
-    print("  [2] Whisper      99 languages · translation")
-    print("  [3] Cohere       most accurate · NVIDIA")
-    print("  [4] Qwen3-ASR    Chinese · Japanese · Korean · experimental")
+    print("  [1] NVIDIA Parakeet V3   fast · CPU/GPU · 25 European languages")
+    print("  [2] OpenAI Whisper       99 languages · translation")
+    print("  [3] Cohere Transcribe-2  14 languages · CPU/NVIDIA")
+    print("  [4] Qwen3-ASR            Chinese · Japanese · Korean · experimental")
     print("Cloud:")
-    print("  [5] REST API     OpenAI · Groq · Cohere · custom")
-    print("  [6] Realtime WS  low-latency streaming")
+    print("  [5] REST API             OpenAI · Groq · Cohere · ElevenLabs · AssemblyAI · custom")
+    print("  [6] Realtime WS          OpenAI · Gemini · ElevenLabs · Deepgram · self-hosted")
     print()
 
     # Seed the default with the installed backend, else the configured one, so
@@ -315,15 +381,16 @@ def _prompt_backend_selection(existing_cfg: Optional[dict] = None):
         try:
             choice = Prompt.ask("Select backend", choices=['1', '2', '3', '4', '5', '6'],
                                 default=default_backend_choice)
-            onnx_model = None
+            model_choice = None
             if choice == '1':
-                selected, onnx_model = _prompt_parakeet_selection(existing_cfg, current_backend)
+                selected, model_choice = _prompt_parakeet_selection(existing_cfg, current_backend)
             elif choice == '2':
                 selected = _resolve_whisper_engine(current_backend)
                 print(f"  Engine: {BACKEND_DISPLAY_NAMES.get(selected, selected)}")
+            elif choice == '3':
+                selected, model_choice = _prompt_cohere_selection(existing_cfg)
             else:
-                selected = {'3': 'cohere-transcribe', '4': 'qwen3-asr',
-                            '5': 'rest-api', '6': 'realtime-ws'}[choice]
+                selected = {'4': 'qwen3-asr', '5': 'rest-api', '6': 'realtime-ws'}[choice]
 
             switching_local_backends = False
             if current_backend and current_backend != selected:
@@ -335,14 +402,18 @@ def _prompt_backend_selection(existing_cfg: Optional[dict] = None):
                     cleanup_venv = Confirm.ask("Remove the local venv to free space?", default=False)
                     return (selected, cleanup_venv, False, None)
 
+            if (current_backend == selected and selected in LOCAL_INSTALL_BACKENDS
+                    and dependencies_changed_since_setup(selected)):
+                print(f"\n{BACKEND_DISPLAY_NAMES.get(selected, selected)} needs an update.")
+                return (selected, False, True, model_choice)
             if current_backend == selected and selected in LOCAL_INSTALL_BACKENDS:
-                # Picking another ONNX model is a model change, not a reinstall.
-                if (selected == 'onnx-asr'
-                        and onnx_model != resolve_model(existing_cfg or {})[0]):
-                    return (selected, False, False, onnx_model)
+                # Picking another model is a model change, not a reinstall.
+                if (model_choice is not None
+                        and model_choice != _configured_model(selected, existing_cfg)):
+                    return (selected, False, False, model_choice)
                 print(f"\n{BACKEND_DISPLAY_NAMES.get(selected, selected)} is already installed.")
                 if not Confirm.ask("Reinstall backend?", default=False):
-                    return (selected, False, False, onnx_model)
+                    return (selected, False, False, model_choice)
             elif current_backend == selected and selected in _CLOUD_BACKENDS:
                 print(f"\n{BACKEND_DISPLAY_NAMES.get(selected, selected)} is already configured.")
                 if not Confirm.ask("Reconfigure backend?", default=False):
@@ -351,7 +422,7 @@ def _prompt_backend_selection(existing_cfg: Optional[dict] = None):
             print(f"\n✓ Selected: {BACKEND_DISPLAY_NAMES.get(selected, selected)}")
             # Reinstalling or switching local backends rebuilds a clean venv.
             wants_reinstall = (current_backend == selected) or switching_local_backends
-            return (selected, False, wants_reinstall, onnx_model)
+            return (selected, False, wants_reinstall, model_choice)
         except KeyboardInterrupt:
             print("\n\nCancelled by user.")
             raise
@@ -421,6 +492,39 @@ def _prompt_faster_whisper_model_selection(current_model: Optional[str] = None) 
             continue
 
 
+# Self-hosted server presets: they only fill in how the server speaks, so a
+# server that isn't listed works the same way through the options in the docs.
+_SELF_HOSTED_KEYS = (
+    'websocket_protocol', 'websocket_sample_rate', 'websocket_session_format', 'websocket_live_text',
+)
+_REALTIME_SERVER_PRESETS = (
+    # (label, blurb, default URL, default model, options)
+    ('NeMo-Speech.cpp', 'self-hosted · English · live typing',
+     'ws://127.0.0.1:8080/v1/realtime', 'nemotron-speech-streaming-en-0.6b', {
+         'websocket_sample_rate': 16000,
+         'websocket_session_format': 'flat',
+         'websocket_live_text': 'append_only',
+     }),
+    ('Phonon', 'self-hosted · English', '', 'phonon-2', {'websocket_protocol': 'phonon'}),
+    ('Other server', 'any OpenAI Realtime-compatible endpoint', '', '', {}),
+)
+
+
+def _warn_recording_mode_conflict(provider_id, custom_config, recording_mode):
+    """Warn when a one-stream-per-recording protocol meets a mode that commits mid-recording."""
+    if recording_mode not in ('continuous', 'long_form'):
+        return
+    try:
+        protocol = resolve_protocol(provider_id, (custom_config or {}).get('websocket_protocol'))
+    except ValueError:
+        return
+    if not protocol.per_recording_session:
+        return
+    provider = get_provider(provider_id) if provider_id != 'custom' else None
+    name = provider['name'] if provider else protocol.id
+    log_warning(f"{name} can't run {recording_mode}; use toggle, push_to_talk or auto")
+
+
 def _prompt_realtime_provider_model_selection():
     """
     Prompt user for realtime provider and model selection in one flat list.
@@ -447,27 +551,25 @@ def _prompt_realtime_provider_model_selection():
                 f"{provider['name']}: {model_data['name']} - {model_data['description']}"
             )
 
-    custom_choice = len(realtime_options) + 1
-    print(f"  [{custom_choice}] Custom WebSocket endpoint")
+    first_server = len(realtime_options) + 1
+    for offset, (label, blurb, *_rest) in enumerate(_REALTIME_SERVER_PRESETS):
+        print(f"  [{first_server + offset}] {label} - {blurb}")
     print()
 
-    choices = [str(i) for i in range(1, custom_choice + 1)]
+    choices = [str(i) for i in range(1, first_server + len(_REALTIME_SERVER_PRESETS))]
 
     while True:
         try:
             choice = Prompt.ask("Select provider and model", choices=choices, default='1')
             choice_num = int(choice)
 
-            if choice_num == custom_choice:
-                print("\n" + "="*60)
-                print("Custom WebSocket Configuration")
-                print("="*60)
-                print("\nConfigure a custom realtime WebSocket backend.")
-                print()
+            if choice_num >= first_server:
+                label, _blurb, default_url, default_model, preset = _REALTIME_SERVER_PRESETS[choice_num - first_server]
+                print(f"\n✓ Selected: {label}")
 
-                websocket_url = Prompt.ask("WebSocket URL (e.g., wss://api.example.com/v1/realtime)", default="")
+                websocket_url = Prompt.ask("WebSocket URL", default=default_url or None)
                 if not websocket_url:
-                    log_error("WebSocket URL is required for custom realtime backends")
+                    log_error("A WebSocket URL is required")
                     if not Confirm.ask("Try again?", default=True):
                         return None
                     continue
@@ -477,21 +579,23 @@ def _prompt_realtime_provider_model_selection():
                     if not Confirm.ask("Continue anyway?", default=True):
                         continue
 
-                model_id = Prompt.ask("Model identifier", default="")
+                model_id = Prompt.ask("Model", default=default_model or None)
                 if not model_id:
-                    log_error("Model identifier is required for custom realtime backends")
+                    log_error("A model name is required")
                     if not Confirm.ask("Try again?", default=True):
                         return None
                     continue
 
-                has_api_key = Confirm.ask("Do you have an API key?", default=False)
                 api_key = None
-                if has_api_key:
+                if Confirm.ask("API key? Most self-hosted servers need none", default=False):
                     api_key = getpass.getpass("Enter API key: ")
                     if api_key:
                         save_credential('custom', api_key)
 
-                custom_config = {'websocket_url': websocket_url}
+                custom_config = {'websocket_url': websocket_url, **preset}
+                if preset.get('websocket_live_text') == 'append_only':
+                    custom_config['realtime_live_typing'] = Confirm.ask(
+                        "Type words while you speak? (experimental)", default=True)
                 return ('custom', model_id, api_key, custom_config)
 
             provider_id, provider, model_id, model_data = realtime_options[choice_num - 1]
@@ -744,7 +848,7 @@ def _prompt_remote_provider_selection(filter_realtime: bool = False):
             continue
 
 
-def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: str, custom_config: Optional[dict] = None, backend_type: str = 'rest-api') -> dict:
+def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: str, custom_config: Optional[dict] = None, backend_type: str = 'rest-api', existing_cfg: Optional[dict] = None) -> dict:
     """
     Generate remote backend configuration based on provider/model selection.
     
@@ -754,6 +858,7 @@ def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: 
         api_key: API key to use
         custom_config: Custom config dict for custom backends
         backend_type: Backend type ('rest-api' or 'realtime-ws')
+        existing_cfg: Current config, to keep REST fallbacks for an unchanged endpoint
     
     Returns:
         Configuration dictionary ready to be saved
@@ -768,6 +873,10 @@ def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: 
         # omit, or a custom URL from an earlier setup overrides the provider's
         # own endpoint.
         config['websocket_url'] = (custom_config or {}).get('websocket_url')
+        for key in _SELF_HOSTED_KEYS:
+            config[key] = (custom_config or {}).get(key)
+        # Asked only for append-only servers; anything else turns it off.
+        config['realtime_live_typing'] = bool((custom_config or {}).get('realtime_live_typing'))
         return config
     
     config = {
@@ -775,6 +884,10 @@ def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: 
         # Deprecated plaintext key: the backend falls back to it when
         # rest_api_provider is None, so clear it or it reaches this endpoint.
         'rest_api_key': None,
+        # setup_config merges into the existing config: a fallback endpoint
+        # left from an earlier provider would receive the new provider's
+        # credential, so every generated REST config starts with none.
+        'rest_fallback_endpoint_urls': [],
     }
 
     if custom_config:
@@ -799,6 +912,16 @@ def _generate_remote_config(provider_id: str, model_id: Optional[str], api_key: 
         config['rest_api_provider'] = provider_id
         config['rest_headers'] = {}  # Clear custom headers from an earlier setup
         config['rest_body'] = model_config['body'].copy()
+
+    # Fallbacks are mirrors that get this endpoint's key: keep them only if
+    # the endpoint and provider are unchanged.
+    existing = existing_cfg or {}
+    fallbacks = existing.get('rest_fallback_endpoint_urls') or []
+    if (fallbacks and existing.get('rest_endpoint_url') == config['rest_endpoint_url']
+            and existing.get('rest_api_provider') == config['rest_api_provider']):
+        config['rest_fallback_endpoint_urls'] = list(fallbacks)
+    elif fallbacks:
+        log_warning("Endpoint changed: fallback endpoints cleared")
     
     return config
 
@@ -863,7 +986,7 @@ def setup_command(python_path: Optional[str] = None):
 
     Args:
         python_path: Optional path to Python executable to use for venv creation.
-                     If None, auto-detects a compatible Python (3.14 or earlier).
+                     If None, auto-detects a compatible Python (3.15 or earlier).
     """
     print("\n" + "="*60)
     print("hyprwhspr setup")
@@ -892,7 +1015,7 @@ def setup_command(python_path: Optional[str] = None):
                 print()
                 if not Confirm.ask("Continue anyway? (Cloud backends will still work)", default=True):
                     log_info("Setup cancelled.")
-                    log_info("Install Python 3.14 or 3.13, then re-run: hyprwhspr setup")
+                    log_info("Install a supported Python using the guidance above, then re-run: hyprwhspr setup")
                     return
                 print()
 
@@ -902,6 +1025,7 @@ def setup_command(python_path: Optional[str] = None):
     # Load the existing config (if any) so each prompt below can default to the
     # current value — re-running setup then keeps settings on Enter.
     existing_cfg = _load_existing_setup_config()
+    remaining = Remaining()
 
     # Step 1: Backend selection (now returns tuple: (backend, cleanup_venv))
     backend_result = _prompt_backend_selection(existing_cfg)
@@ -910,10 +1034,10 @@ def setup_command(python_path: Optional[str] = None):
         return False
     
     # Handle tuple or string return (backward compatibility)
-    onnx_model = None
+    model_choice = None
     if isinstance(backend_result, tuple):
         if len(backend_result) == 4:
-            backend, cleanup_venv, wants_reinstall, onnx_model = backend_result
+            backend, cleanup_venv, wants_reinstall, model_choice = backend_result
         elif len(backend_result) == 3:
             backend, cleanup_venv, wants_reinstall = backend_result
         elif len(backend_result) == 2:
@@ -937,7 +1061,8 @@ def setup_command(python_path: Optional[str] = None):
     
     onnx_selection = None
     if backend_normalized == 'onnx-asr':
-        onnx_selection = resolve_model(existing_cfg, onnx_model)
+        onnx_selection = resolve_model(existing_cfg, model_choice)
+    cohere_model = model_choice if backend_normalized == 'cohere-transcribe' else None
 
     # Handle backend switching
     if current_backend and current_backend != backend_normalized and not os.environ.get("HYPRWHSPR_GENERATION"):
@@ -974,37 +1099,14 @@ def setup_command(python_path: Optional[str] = None):
                 log_warning("Skipping backend installation. You can install it later.")
                 log_warning("Backend installation is required for local transcription to work.")
                 backend_install_skipped = True
+                remaining.need('Install the selected backend with: hyprwhspr setup')
             else:
                 backend_install_skipped = False
 
-                # Cohere Transcribe is a gated HuggingFace model — each user must accept
-                # the license and authenticate with their own token before downloading.
-                if backend_normalized == 'cohere-transcribe':
-                    existing_hf_token = get_credential('huggingface')
-                    if existing_hf_token:
-                        log_success("HuggingFace token already saved — skipping prompt")
-                    else:
-                        print("\nCohere Transcribe is a gated model on HuggingFace.")
-                        print("Before continuing:")
-                        print("  1. Accept the license at: https://huggingface.co/CohereLabs/cohere-transcribe-03-2026")
-                        print("  2. Generate a read token at: https://huggingface.co/settings/tokens")
-                        hf_token = Prompt.ask("\nHuggingFace token", password=True)
-                        if hf_token and hf_token.strip():
-                            token_clean = hf_token.strip()
-                            # Basic format check: HF read tokens start with "hf_"
-                            if not token_clean.startswith('hf_'):
-                                log_warning("Token doesn't start with 'hf_' — double-check you copied a read token")
-                            else:
-                                masked = token_clean[:6] + '*' * (len(token_clean) - 9) + token_clean[-3:]
-                                log_success(f"Token received: {masked} ({len(token_clean)} chars)")
-                            save_credential('huggingface', token_clean)
-                            log_success("HuggingFace token securely saved")
-                        else:
-                            log_warning("No token provided — model download will likely fail")
-
                 # Pass force_rebuild=True when reinstalling to ensure clean venv
                 # Use normalized backend to ensure 'amd' -> 'vulkan' for new installs
-                if not install_backend(backend_normalized, force_rebuild=wants_reinstall, custom_python=python_path):
+                if not install_backend(backend_normalized, force_rebuild=wants_reinstall,
+                                       custom_python=python_path, cohere_model=cohere_model):
                     log_error("Backend installation failed. Setup cannot continue.")
                     return False
                 
@@ -1028,7 +1130,8 @@ def setup_command(python_path: Optional[str] = None):
         
         # Generate remote configuration
         try:
-            remote_config = _generate_remote_config(provider_id, model_id, api_key, custom_config, backend_type='rest-api')
+            remote_config = _generate_remote_config(provider_id, model_id, api_key, custom_config, backend_type='rest-api',
+                                                    existing_cfg=existing_cfg)
             log_success("Remote configuration generated")
         except Exception as e:
             log_error(f"Failed to generate remote configuration: {e}")
@@ -1049,6 +1152,8 @@ def setup_command(python_path: Optional[str] = None):
             log_error(f"Failed to generate realtime configuration: {e}")
             return False
         
+        _warn_recording_mode_conflict(provider_id, custom_config,
+                                      ConfigManager().get_setting('recording_mode'))
         realtime_mode = get_realtime_mode(provider_id, model_id)
         remote_config['realtime_mode'] = realtime_mode
         if realtime_mode == 'converse':
@@ -1077,17 +1182,33 @@ def setup_command(python_path: Optional[str] = None):
     if not backend_install_skipped:
         if backend_normalized not in ['rest-api', 'remote', 'realtime-ws', 'onnx-asr', 'parakeet-cpp', 'faster-whisper', 'cohere-transcribe', 'qwen3-asr']:
             # Local backend - prompt for model selection
-            # Note: ONNX-ASR, faster-whisper, cohere-transcribe and qwen3-asr
-            # all carry their own models and never use Whisper.cpp ones.
+            # Other local backends pick or carry their own models.
             selected_model = _prompt_model_selection(current_model=existing_cfg.get('model'))
         elif backend_normalized == 'faster-whisper':
             faster_whisper_model = _prompt_faster_whisper_model_selection(current_model=existing_cfg.get('faster_whisper_model'))
-            if download_faster_whisper_model(faster_whisper_model):
-                log_success(f"Model {faster_whisper_model} downloaded successfully")
-            else:
-                log_warning(f"Model download failed. You can download it later with:")
-                log_warning(f"  hyprwhspr model download {faster_whisper_model}")
     
+    # Recommended settings: every preference below takes the answer Enter would
+    # give. Steps that edit files outside hyprwhspr (bars, compositor shortcut,
+    # accessibility bridge) still ask.
+    print("\n" + "="*60)
+    print("Preferences")
+    print("="*60)
+    print("\nUse your current preferences where available, with defaults for anything new.")
+    print("Set up the background service and typing permissions; permissions may ask for your password.")
+    print("Bar and desktop shortcut changes are confirmed separately.")
+    print("Choose no to review each preference. Change them later with: hyprwhspr setup")
+    express = Confirm.ask("Use recommended settings?", default=True)
+
+    def say(*args, **kwargs):
+        if not express:
+            print(*args, **kwargs)
+
+    def confirm(question, default):
+        return default if express else Confirm.ask(question, default=default)
+
+    def choose(question, default, choices=None):
+        return default if express else Prompt.ask(question, choices=choices, default=default)
+
     # Step 3: Bar integration - offer whichever supported shells are detected
     print("\n" + "="*60)
     print("Bar Integration")
@@ -1110,11 +1231,12 @@ def setup_command(python_path: Optional[str] = None):
     if not waybar_installed and not noctalia_installed:
         print("\nNo supported bar detected (Waybar, Noctalia).")
         setup_waybar_choice = Confirm.ask("Set up Waybar integration anyway?", default=False)
+    setup_tray_choice = _prompt_tray_icon(existing_cfg, setup_waybar_choice or setup_noctalia_choice, express)
     
     # Step 3b: Recording status indicator setup
-    print("\n" + "="*60)
-    print("Recording Status Indicator")
-    print("="*60)
+    say("\n" + "="*60)
+    say("Recording Status Indicator")
+    say("="*60)
 
     # GNOME/Mutter does not implement the layer-shell protocol the animated
     # overlay needs. There the overlay degrades to a focus-stealing toplevel
@@ -1123,12 +1245,12 @@ def setup_command(python_path: Optional[str] = None):
     is_mutter_session = _is_gnome_or_mutter_session()
 
     if is_mutter_session:
-        print("\nGNOME/Mutter detected. The animated overlay needs the layer-shell")
-        print("protocol, which Mutter does not support, so recording status is shown")
-        print("as desktop notifications instead (they never steal keyboard focus).")
-        print("This needs 'notify-send' (libnotify) — no GTK4/gtk4-layer-shell required.")
-        print("Note: ASCII text is typed directly on US layouts; set prefer_clipboard_paste: true")
-        print("to route dictation through clipboard managers such as Cliphist or CopyQ.")
+        say("\nGNOME/Mutter detected. The animated overlay needs the layer-shell")
+        say("protocol, which Mutter does not support, so recording status is shown")
+        say("as desktop notifications instead (they never steal keyboard focus).")
+        say("This needs 'notify-send' (libnotify) — no GTK4/gtk4-layer-shell required.")
+        say("Note: ASCII text is typed directly on US layouts; set prefer_clipboard_paste: true")
+        say("to route dictation through clipboard managers such as Cliphist or CopyQ.")
 
         if shutil.which('notify-send') is None:
             if Path('/etc/debian_version').exists():
@@ -1139,22 +1261,24 @@ def setup_command(python_path: Optional[str] = None):
                 notify_pkg = "libnotify-tools"
             else:
                 notify_pkg = "libnotify (Arch naming)"
-            print(f"\nNote: 'notify-send' not found. Install: {notify_pkg}")
+            print(f"\nRecording notifications need 'notify-send'. Install: {notify_pkg}")
 
-        setup_mic_osd_choice = Confirm.ask("Show recording status as desktop notifications?", default=_bool_default(existing_cfg, 'mic_osd_enabled', True))
+        setup_mic_osd_choice = confirm("Show recording status as desktop notifications?", default=_bool_default(existing_cfg, 'mic_osd_enabled', True))
+        if setup_mic_osd_choice and shutil.which('notify-send') is None:
+            remaining.suggest(f'Install {notify_pkg} for recording notifications.')
     else:
-        print("\nShows a visual overlay during recording with animated bars")
-        print("and a pulsing indicator. Requires GTK4, PyCairo, and gtk4-layer-shell.")
-        print("(On compositors without layer-shell support — e.g. GNOME/Mutter — the")
-        print("status automatically falls back to desktop notifications instead.)")
+        say("\nShows a visual overlay during recording with animated bars")
+        say("and a pulsing indicator. Requires GTK4, PyCairo, and gtk4-layer-shell.")
+        say("(On compositors without layer-shell support — e.g. GNOME/Mutter — the")
+        say("status automatically falls back to desktop notifications instead.)")
 
         # Check if dependencies are available using service's Python
         mic_osd_available, mic_osd_reason = _check_mic_osd_availability()
         if not mic_osd_available:
-            print(f"\nNote: {mic_osd_reason}")
+            say(f"\nNote: {mic_osd_reason}")
 
         if mic_osd_available:
-            setup_mic_osd_choice = Confirm.ask("Enable mic-osd visualization?", default=_bool_default(existing_cfg, 'mic_osd_enabled', True))
+            setup_mic_osd_choice = confirm("Enable mic-osd visualization?", default=_bool_default(existing_cfg, 'mic_osd_enabled', True))
         else:
             # Provide distro-appropriate package names
             if Path('/etc/debian_version').exists():
@@ -1165,8 +1289,10 @@ def setup_command(python_path: Optional[str] = None):
                 pkg_hint = "python3-gobject python3-pycairo typelib-1_0-Gtk-4_0 (gtk4-layer-shell from community repo)"
             else:
                 pkg_hint = "python-gobject python-cairo gtk4 gtk4-layer-shell (Arch naming)"
-            print(f"\nDependencies not found. Install: {pkg_hint}")
-            setup_mic_osd_choice = Confirm.ask("Enable mic-osd anyway (will work after installing deps)?", default=_bool_default(existing_cfg, 'mic_osd_enabled', False))
+            print(f"\nRecording overlay dependencies not found. Install: {pkg_hint}")
+            setup_mic_osd_choice = confirm("Enable mic-osd anyway (will work after installing deps)?", default=_bool_default(existing_cfg, 'mic_osd_enabled', False))
+            if setup_mic_osd_choice:
+                remaining.suggest(f'Install recording overlay dependencies: {pkg_hint}')
 
     # Step 3b-ii: Focused-window detection for paste-shortcut auto-selection.
     # Compositors we can query directly (Hyprland, niri) and XWayland windows need
@@ -1193,34 +1319,34 @@ def setup_command(python_path: Optional[str] = None):
         a11y_bridge_enabled = _offer_accessibility_bridge("KDE Plasma", desktop_is_gnome=False)
 
     # Step 3c: Audio ducking setup
-    print("\n" + "="*60)
-    print("Audio Ducking")
-    print("="*60)
-    print("\nAutomatically reduces system volume while recording to prevent")
-    print("audio interference with your microphone.")
+    say("\n" + "="*60)
+    say("Audio Ducking")
+    say("="*60)
+    say("\nAutomatically reduces system volume while recording to prevent")
+    say("audio interference with your microphone.")
 
-    setup_audio_ducking_choice = Confirm.ask("Enable audio ducking?", default=_bool_default(existing_cfg, 'audio_ducking', True))
+    setup_audio_ducking_choice = confirm("Enable audio ducking?", default=_bool_default(existing_cfg, 'audio_ducking', True))
     audio_ducking_percent = 50  # Default
     audio_ducking_mode = 'duck'
     if setup_audio_ducking_choice:
-        print("\nHow should other audio be quieted?")
-        print("  duck  = lower the volume of every app (recommended)")
-        print("  pause = pause media players (browser, Spotify, mpv) and resume after,")
-        print("          then duck whatever has no player controls")
+        say("\nHow should other audio be quieted?")
+        say("  duck  = lower the volume of every app (recommended)")
+        say("  pause = pause media players (browser, Spotify, mpv) and resume after,")
+        say("          then duck whatever has no player controls")
         existing_mode = str(existing_cfg.get('audio_ducking_mode', 'duck')).lower()
         if existing_mode not in ('duck', 'pause'):
             existing_mode = 'duck'
-        audio_ducking_mode = Prompt.ask("Mode", choices=['duck', 'pause'], default=existing_mode)
+        audio_ducking_mode = choose("Mode", choices=['duck', 'pause'], default=existing_mode)
 
         if audio_ducking_mode == 'pause':
             # Pause mode still ducks apps without MPRIS controls (PlaybackSuppressor)
-            print("\nApps without player controls are lowered instead. By how much?")
+            say("\nApps without player controls are lowered instead. By how much?")
         else:
-            print("\nHow much to reduce volume BY during recording?")
-        print("  50 = reduce to 50% of original (recommended)")
-        print("  70 = reduce to 30% of original (aggressive)")
-        print("  30 = reduce to 70% of original (subtle)")
-        ducking_input = Prompt.ask("Reduction percentage", default=str(existing_cfg.get('audio_ducking_percent', 50)))
+            say("\nHow much to reduce volume BY during recording?")
+        say("  50 = reduce to 50% of original (recommended)")
+        say("  70 = reduce to 30% of original (aggressive)")
+        say("  30 = reduce to 70% of original (subtle)")
+        ducking_input = choose("Reduction percentage", default=str(existing_cfg.get('audio_ducking_percent', 50)))
         try:
             audio_ducking_percent = max(0, min(100, int(ducking_input)))
         except ValueError:
@@ -1231,8 +1357,8 @@ def setup_command(python_path: Optional[str] = None):
     # Detect if user is running Hyprland
     is_hyprland_session = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') is not None
     current_desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
-    hypr_config_dir = USER_HOME / '.config' / 'hypr'
-    hypr_config_exists = (hypr_config_dir / 'hyprland.conf').exists() or (hypr_config_dir / 'bindings.conf').exists()
+    hypr_config_dir = _hypr_config_dir()
+    hypr_config_exists = any((hypr_config_dir / name).exists() for name in ('hyprland.lua', 'hyprland.conf', 'bindings.conf'))
 
     # Only show Hyprland section if relevant
     if is_hyprland_session or hypr_config_exists or 'hyprland' in current_desktop:
@@ -1241,48 +1367,62 @@ def setup_command(python_path: Optional[str] = None):
         print("="*60)
         print("\nUse Hyprland's native compositor bindings instead of evdev keyboard grabbing.")
         print("Better compatibility with keyboard remappers.")
-        print("Requires adding bindings to ~/.config/hypr/hyprland.conf or bindings.conf")
+        print("Requires adding bindings to ~/.config/hypr/hyprland.conf, bindings.conf or hyprland.lua")
 
         if is_hyprland_session:
             print("\nHyprland session detected.")
-            setup_hyprland_choice = Confirm.ask("Configure Hyprland compositor bindings?", default=_bool_default(existing_cfg, 'use_hypr_bindings', True))
+            setup_hyprland_choice = Confirm.ask("Configure Hyprland compositor bindings?", default=_bool_default(existing_cfg, 'external_bindings', True))
         elif hypr_config_exists:
             print(f"\nHyprland configuration detected at: {hypr_config_dir}")
-            setup_hyprland_choice = Confirm.ask("Configure Hyprland compositor bindings?", default=_bool_default(existing_cfg, 'use_hypr_bindings', True))
+            setup_hyprland_choice = Confirm.ask("Configure Hyprland compositor bindings?", default=_bool_default(existing_cfg, 'external_bindings', True))
         else:
             print("\nHyprland configuration not found.")
-            setup_hyprland_choice = Confirm.ask("Set up Hyprland compositor bindings anyway?", default=_bool_default(existing_cfg, 'use_hypr_bindings', False))
+            setup_hyprland_choice = Confirm.ask("Set up Hyprland compositor bindings anyway?", default=_bool_default(existing_cfg, 'external_bindings', False))
     else:
         # Not a Hyprland system - skip this section entirely
         setup_hyprland_choice = False
+
+    # Step 3d-ii: the same offer for the other compositors setup can configure.
+    compositor = None if setup_hyprland_choice else detect_compositor()
+    setup_compositor_choice = False
+    if compositor:
+        label = COMPOSITOR_LABELS[compositor]
+        print("\n" + "="*60)
+        print(f"{label} Shortcut")
+        print("="*60)
+        print(f"\nLet {label} own Super+Alt+D instead of reading the keyboard directly.")
+        print("No input group, no logout.")
+        setup_compositor_choice = Confirm.ask(
+            f"Add the shortcut to {label}?",
+            default=_bool_default(existing_cfg, 'external_bindings', True))
 
     # Step 3e: Keyboard device allowlist (which keyboards the shortcut listens to).
     # Gate this so routine setup re-runs do not always show the device table.
     keyboard_cfg = existing_cfg
     current_allowlist = keyboard_cfg.get('keyboard_device_names') or []
     keyboard_allowlist_choice = None
-    if Confirm.ask("Configure keyboard allowlist?",
-                   default=not bool(current_allowlist)):
+    if not express and Confirm.ask("Configure keyboard allowlist?",
+                                   default=not bool(current_allowlist)):
         # Returns names / [] (auto-detect) / None (unchanged). Prints its own header.
         keyboard_allowlist_choice = _run_keyboard_selection(keyboard_cfg)
 
     # Step 4: Systemd setup
-    print("\n" + "="*60)
-    print("Systemd Service")
-    print("="*60)
-    print("\nSystemd user service will run hyprwhspr in the background.")
-    print("This will enable/configure:")
-    print("  • hyprwhspr.service (main application)")
-    setup_systemd_choice = Confirm.ask("Set up systemd user service?", default=True)
+    say("\n" + "="*60)
+    say("Systemd Service")
+    say("="*60)
+    say("\nSystemd user service will run hyprwhspr in the background.")
+    say("This will enable/configure:")
+    say("  • hyprwhspr.service (main application)")
+    setup_systemd_choice = confirm("Set up systemd user service?", default=True)
     
     # Step 5: Permissions setup
-    print("\n" + "="*60)
-    print("Permissions Setup")
-    print("="*60)
-    print("\nAdds you to required groups (input, audio, tty)")
-    print("and configures uinput device permissions.")
-    print("Note: Requires sudo access.")
-    setup_permissions_choice = Confirm.ask("Set up permissions?", default=True)
+    say("\n" + "="*60)
+    say("Permissions Setup")
+    say("="*60)
+    say("\nLets hyprwhspr type for you. Adds you to the input group")
+    say("only when the shortcut is read straight from the keyboard.")
+    say("Note: Requires sudo access.")
+    setup_permissions_choice = confirm("Set up permissions?", default=True)
     
     # Summary
     print("\n" + "="*60)
@@ -1330,15 +1470,17 @@ def setup_command(python_path: Optional[str] = None):
     elif backend_normalized == 'onnx-asr':
         print(f"Model: {onnx_selection[0]}")
     elif backend_normalized == 'cohere-transcribe':
-        print("Model: CohereLabs/cohere-transcribe-03-2026 (~4 GB, downloaded during setup)")
+        print(f"Model: {_cohere_summary(cohere_model or _configured_model(backend_normalized, existing_cfg), existing_cfg)}")
     elif backend_normalized == 'parakeet-cpp':
         print('Model: Parakeet TDT v3 Q8_0 (experimental)')
     elif backend_normalized == 'qwen3-asr':
-        print("Model: Qwen3-ASR 1.7B Q8_0 (~2.4 GB, downloaded during setup)")
+        print(f"Model: Qwen3-ASR {existing_cfg.get('qwen3_asr_model') or DEFAULT_QWEN_MODEL}")
     print(f"Waybar integration: {'Yes' if setup_waybar_choice else 'No'}")
     if noctalia_installed:
         print(f"Noctalia integration: {'Yes' if setup_noctalia_choice else 'No'}")
-    _status_label = "Recording status (notifications)" if is_mutter_session else "Mic-OSD visualization"
+    if setup_tray_choice is not None:
+        print(f"Tray icon: {'Yes' if setup_tray_choice else 'No'}")
+    _status_label = "Recording indicator (notifications)" if is_mutter_session else "Recording indicator"
     if setup_mic_osd_choice and not is_mutter_session and not mic_osd_available:
         print(f"{_status_label}: Yes (enabled, but dependencies missing: {mic_osd_reason})")
     else:
@@ -1347,34 +1489,44 @@ def setup_command(python_path: Optional[str] = None):
         print(f"Audio ducking: Yes ({audio_ducking_mode} mode, {audio_ducking_percent}% reduction)")
     else:
         print("Audio ducking: No")
-    print(f"Hyprland compositor bindings: {'Yes' if setup_hyprland_choice else 'No'}")
+    if is_hyprland_session or hypr_config_exists or 'hyprland' in current_desktop:
+        print(f"Hyprland shortcut: {'Yes' if setup_hyprland_choice else 'No'}")
+    if compositor:
+        print(f"{COMPOSITOR_LABELS[compositor]} shortcut: {'Yes' if setup_compositor_choice else 'No'}")
     if keyboard_allowlist_choice:
         print(f"Keyboard allowlist: {', '.join(keyboard_allowlist_choice)}")
     elif keyboard_allowlist_choice == []:
         print("Keyboard allowlist: cleared (auto-detect)")
     if setup_systemd_choice:
-        print("Systemd service: Yes (hyprwhspr)")
+        print("Background service: Yes")
     else:
-        print("Systemd service: No")
-    print(f"Permissions: {'Yes' if setup_permissions_choice else 'No'}")
+        print("Background service: No")
+    print(f"Typing permissions (requires sudo): {'Yes' if setup_permissions_choice else 'No'}")
 
     # Paste mode detection notice — only shown when auto-detection won't work at runtime.
     # Per-app paste detection: Hyprland uses hyprctl, Niri uses niri msg
-    # (NIRI_SOCKET), XWayland uses xdotool, and GNOME/KDE use the AT-SPI
+    # (NIRI_SOCKET), Sway uses its IPC socket plus ydotool for XWayland apps,
+    # and GNOME/KDE use the AT-SPI
     # accessibility bridge (offered above). A pure-Wayland compositor with none of
     # these can't tell terminals from other apps, so terminal paste (Ctrl+Shift+V)
     # isn't auto-selected there.
+    from sway_focus import is_sway_session
+    _has_sway = is_sway_session()
     _has_hyprctl = bool(shutil.which('hyprctl'))
     _has_niri = bool(shutil.which('niri')) and bool(os.environ.get('NIRI_SOCKET'))
     _has_xdotool = bool(shutil.which('xdotool'))
     # Only an actually-enabled bridge counts as a route: declining the prompt, or
     # missing bindings, leaves the user with no detection and needing the advice.
     _has_a11y_route = a11y_bridge_enabled
-    if not _has_a11y_route and not _has_hyprctl and not _has_niri and not _has_xdotool:
+    if _has_sway:
+        print("\nSway paste checks focus first. If Sway can't confirm it, nothing is pasted.")
+        if not shutil.which('ydotool') and not _has_xdotool:
+            print("XWayland apps like Steam and Wine need ydotool or xdotool.")
+    elif not _has_a11y_route and not _has_hyprctl and not _has_niri and not _has_xdotool:
         print("\nNote: Window detection unavailable on this system (no hyprctl, niri session, or xdotool).")
         print("Paste will default to Ctrl+V, which works in most apps but not terminals.")
         print("If a paste ever lands in the wrong place, you can override the key combo")
-        print("with paste_mode — see docs/CONFIGURATION.md (Paste mode).")
+        print("with paste_mode — see docs/usage/PASTE.md.")
 
     print()
 
@@ -1396,20 +1548,30 @@ def setup_command(python_path: Optional[str] = None):
             setup_config(backend=backend_normalized, remote_config=remote_config)
         else:
             setup_config(backend=backend_normalized, model=selected_model)
-        if faster_whisper_model:
+        if faster_whisper_model or cohere_model:
             config = ConfigManager()
-            config.set_setting('faster_whisper_model', faster_whisper_model)
+            if faster_whisper_model:
+                config.set_setting('faster_whisper_model', faster_whisper_model)
+            if cohere_model:
+                config.set_setting('cohere_transcribe_model', cohere_model)
             config.save_config()
         
         # Step 2: Bar integration
         if setup_waybar_choice:
-            setup_waybar('install')
+            if setup_waybar('install') is False:
+                remaining.suggest('Finish Waybar integration using the instructions above.')
         else:
             log_info("Skipping Waybar integration")
         if setup_noctalia_choice:
-            setup_noctalia('install')
+            if setup_noctalia('install') is False:
+                remaining.suggest('Finish Noctalia integration using the instructions above.')
         elif noctalia_installed:
             log_info("Skipping Noctalia integration")
+        if setup_tray_choice is not None:
+            traycfg = ConfigManager()
+            traycfg.set_setting('tray_icon_enabled', setup_tray_choice)
+            traycfg.save_config()
+            log_info(f"Tray icon {'enabled' if setup_tray_choice else 'disabled'}")
         
         # Step 2b: Mic-OSD
         if setup_mic_osd_choice:
@@ -1450,7 +1612,7 @@ def setup_command(python_path: Optional[str] = None):
             print("="*60)
             # Update config to use Hyprland bindings
             config = ConfigManager()
-            config.set_setting('use_hypr_bindings', True)
+            config.set_setting('external_bindings', True)
             config.set_setting('grab_keys', False)
             config.save_config()
             log_success("Configuration updated for Hyprland compositor bindings")
@@ -1458,87 +1620,52 @@ def setup_command(python_path: Optional[str] = None):
             # Add bindings to Hyprland config file
             if _setup_hyprland_bindings():
                 log_success("Hyprland bindings added to config file")
+            elif _hyprland_uses_lua():
+                remaining.suggest('Add the Hyprland shortcut shown above to your Lua config.')
             else:
                 log_warning("Could not add Hyprland bindings automatically")
                 log_warning("See README for manual setup instructions")
+                remaining.suggest('Add your Hyprland shortcut; see the Hotkeys guide.')
+        elif setup_compositor_choice:
+            # Only a binding that is really in place may switch evdev off.
+            if setup_compositor_binding(compositor):
+                config = ConfigManager()
+                config.set_setting('external_bindings', True)
+                config.set_setting('grab_keys', False)
+                config.save_config()
+            else:
+                log_info("Keeping the keyboard shortcut until the binding is added")
+                remaining.suggest(f'Add the {COMPOSITOR_LABELS[compositor]} shortcut using the instructions above.')
         else:
-            log_info("Skipping Hyprland compositor bindings setup")
+            log_info("Skipping compositor bindings setup")
         
+        # The model must be in place before the service loads it.
+        model_ready = ensure_model(backend_normalized, faster_whisper_model or selected_model or cohere_model,
+                                   remaining)
+
         # Step 3: Systemd
-        if setup_systemd_choice:
-            setup_systemd('install')
-            
-            # Check if service was already running and restart to pick up config changes
-            try:
-                result = subprocess.run(
-                    ['systemctl', '--user', 'is-active', SERVICE_NAME],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False
-                )
-                if result.returncode == 0:
-                    # Service was already running, restart it
-                    log_info("Restarting hyprwhspr service to apply configuration changes...")
-                    systemd_restart()
-            except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
-                pass  # Service check failed, continue
-        else:
-            log_info("Skipping systemd setup")
-            # Warn if the service is running and won't pick up the new config automatically
-            try:
-                result = subprocess.run(
-                    ['systemctl', '--user', 'is-active', SERVICE_NAME],
-                    capture_output=True, text=True, timeout=2, check=False
-                )
-                if result.returncode == 0:
-                    log_warning("Systemd service is running but setup was skipped.")
-                    log_warning("Restart it for configuration changes to take effect:")
-                    log_warning("  systemctl --user restart hyprwhspr")
-                elif _is_running_manually():
-                    log_warning("hyprwhspr appears to be running manually (not via systemd).")
-                    log_warning("Restart it manually for configuration changes to take effect.")
-            except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
-                pass
-        
+        start_service(setup_systemd_choice, model_ready, remaining)
+
         # Step 4: Permissions
+        relogin_needed = False
         if setup_permissions_choice:
-            setup_permissions()
+            # A compositor binding needs no keyboard access, so no group.
+            relogin_needed = setup_permissions(
+                need_input_group=not ConfigManager().get_setting('external_bindings', False),
+                issues=remaining.required)
         else:
             log_info("Skipping permissions setup")
         
-        # Step 5: Model download (if local backend)
-        if backend not in ['rest-api', 'remote'] and selected_model:
-            # If we got here and backend != 'remote', backend installation succeeded
-            # (or was skipped, but user selected a model, so they want to use it)
-            # Just download the model - we don't need to check if pywhispercpp is importable
-            # (it's in the venv, and the service will use venv Python)
-            print(f"\nDownloading model: {selected_model}")
-            if download_model(selected_model):
-                log_success(f"Model {selected_model} downloaded successfully")
-            else:
-                log_warning(f"Model download failed. You can download it later with:")
-                log_warning(f"  hyprwhspr model download {selected_model}")
-        
         # Step 6: Validation
-        print("\n" + "="*60)
-        print("Validation")
-        print("="*60 + "\n")
-        validate_command()
-        
-        print("\n" + "="*60)
-        log_success("Setup completed!")
-        print("="*60)
-        print("\nNext steps:")
-        if setup_permissions_choice:
-            print("  If initial install, log out and back in (for group permissions)")
-        if setup_systemd_choice:
-            print("  Press hotkey to start dictation!")
-        else:
-            print("  Run hyprwhspr manually or set up systemd service later")
-            print("  Press hotkey to start dictation!")
-        print()
-        
+        validate(remaining)
+
+        if relogin_needed:
+            remaining.suggest('Log out and back in so the keyboard shortcut can use your new group.')
+        config = ConfigManager()
+        if not report(remaining, service_requested=setup_systemd_choice,
+                      shortcut=shortcut_label(config)):
+            return False
+
     except KeyboardInterrupt:
         print("\n\nSetup interrupted by user.")
         log_info("Partial setup completed. You can resume by running 'hyprwhspr setup' again.")
@@ -1552,6 +1679,12 @@ def setup_command(python_path: Optional[str] = None):
 # ==================== Permissions Setup ====================
 
 UINPUT_RULE_CONTENT = '# Allow members of the input group to access uinput device\nKERNEL=="uinput", GROUP="input", MODE="0660"\n'
+# uaccess grants the active session an ACL on the next device event, so typing
+# works with no group and no logout. systemd applies it in 73-seat-late.rules;
+# the file must sort before that. The group rule above stays as the fallback
+# for sessions logind does not consider active.
+UACCESS_RULE_PATH = Path('/etc/udev/rules.d/70-hyprwhspr-uinput.rules')
+UACCESS_RULE_CONTENT = '# Let the active session use uinput without a group\nKERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"\n'
 
 
 def _select_uinput_rule(rules_dir=Path('/etc/udev/rules.d')):
@@ -1580,59 +1713,103 @@ def _select_uinput_rule(rules_dir=Path('/etc/udev/rules.d')):
     return legacy
 
 
-def setup_permissions():
-    """Setup permissions (requires sudo)"""
+def _input_group_state(username):
+    """(member on record, active in this process); None where it cannot be told."""
+    import grp
+    import pwd
+    try:
+        gid = grp.getgrnam('input').gr_gid
+    except KeyError:
+        log_warning('Could not establish prior membership in input; preserving permission ownership uncertainty')
+        return None, None
+    active = gid in os.getgroups() or gid == os.getegid()
+    try:
+        primary_gid = pwd.getpwnam(username).pw_gid
+        return gid in set(os.getgrouplist(username, primary_gid)) | {primary_gid}, active
+    except (KeyError, OSError) as exc:
+        log_warning(f'Could not inspect prior groups for {username}: {exc}; continuing without claiming group ownership')
+        return None, active
+
+
+def _write_udev_rule(path, content) -> bool:
+    """Create a rule file and record that this install added it."""
+    result = run_sudo_command(['tee', str(path)], input_data=content.encode(), check=False)
+    if result.returncode != 0:
+        log_warning(f"Failed to create udev rule (exit code {result.returncode})")
+        log_info(f"You may need to run manually: sudo tee {path}")
+        return False
+    # The rule exists and works; failing to record ownership is not a failed
+    # rule. Unmanaged uninstall reads this receipt too, so record it regardless
+    # of whether a managed generation is active.
+    try:
+        try:
+            from ..managed_install import record_ownership, digest
+        except ImportError:
+            from managed_install import record_ownership, digest
+        if not record_ownership('permission', {'kind': 'rule', 'path': str(path),
+                                               'added': True, 'sha256': digest(path)}):
+            raise record_ownership.last_error
+    except (OSError, ValueError, TypeError, ImportError) as exc:
+        log_warning(f'Created the udev rule but could not record ownership: {exc}')
+    return True
+
+
+def setup_permissions(need_input_group: bool = True, *, issues=None) -> bool:
+    """Set up device permissions (requires sudo).
+
+    need_input_group: the hotkey is read from the keyboard devices through
+    evdev, which only the input group can open. A compositor binding needs
+    neither that nor a logout.
+
+    Returns True when a new group membership still needs a fresh login.
+    Optional issues collects actions for the setup completion summary.
+    """
     log_info("Setting up permissions...")
 
     # Safer way to get username
     username = os.environ.get('SUDO_USER') or os.environ.get('USER') or getpass.getuser()
     if not username:
         log_error("Could not determine username for permissions setup.")
+        if issues is not None:
+            issues.append('Set USER to your login name, then rerun: hyprwhspr setup')
         return False
 
     any_failures = False
+    relogin_needed = False
 
-    # Add user to required groups
-    try:
-        before_groups = None
-        # Establish prior membership for every install flavour, so uninstall can
-        # tell a membership we added from one the user already had.
-        import grp
-        import pwd
+    if not need_input_group:
+        log_info("Shortcut comes from your compositor; no group changes needed")
+    else:
         try:
-            primary_gid = pwd.getpwnam(username).pw_gid
-            gids = set(os.getgrouplist(username, primary_gid)) | {primary_gid}
-            before_groups = {}
-            for group in ('input', 'audio', 'tty'):
-                try:
-                    before_groups[group] = grp.getgrnam(group).gr_gid in gids
-                except KeyError:
-                    log_warning(f'Could not establish prior membership in {group}; preserving permission ownership uncertainty')
-        except (KeyError, OSError) as exc:
-            log_warning(f'Could not inspect prior groups for {username}: {exc}; continuing without claiming group ownership')
-        result = run_sudo_command(['usermod', '-a', '-G', 'input,audio,tty', username], check=False)
-        if result.returncode == 0:
-            if before_groups is not None:
-                # Recorded for every install flavour: both uninstallers drive
-                # group removal purely from this receipt.
-                try:
-                    try:
-                        from ..managed_install import record_ownership
-                    except ImportError:
-                        from managed_install import record_ownership
-                    for group, present in before_groups.items():
-                        record_ownership('permission', {'kind': 'group', 'user': username,
-                                                        'group': group, 'added': not present})
-                except ImportError as exc:
-                    log_warning(f'Groups added, but ownership could not be recorded: {exc}')
-            log_success("Added user to required groups")
-        else:
-            log_warning(f"Failed to add user to groups (exit code {result.returncode})")
-            log_info("You may need to run manually: sudo usermod -a -G input,audio,tty $USER")
+            # Establish prior membership for every install flavour, so uninstall
+            # can tell a membership we added from one the user already had.
+            member, active = _input_group_state(username)
+            if member:
+                log_info("Already in the input group")
+                relogin_needed = active is False
+            else:
+                result = run_sudo_command(['usermod', '-a', '-G', 'input', username], check=False)
+                if result.returncode == 0:
+                    if member is not None:
+                        # Both uninstallers drive group removal purely from this receipt.
+                        try:
+                            try:
+                                from ..managed_install import record_ownership
+                            except ImportError:
+                                from managed_install import record_ownership
+                            record_ownership('permission', {'kind': 'group', 'user': username,
+                                                            'group': 'input', 'added': True})
+                        except ImportError as exc:
+                            log_warning(f'Group added, but ownership could not be recorded: {exc}')
+                    log_success("Added user to the input group")
+                    relogin_needed = active is not True
+                else:
+                    log_warning(f"Failed to add user to the input group (exit code {result.returncode})")
+                    log_info("You may need to run manually: sudo usermod -a -G input $USER")
+                    any_failures = True
+        except Exception as e:
+            log_warning(f"Failed to add user to the input group: {e}")
             any_failures = True
-    except Exception as e:
-        log_warning(f"Failed to add user to groups: {e}")
-        any_failures = True
 
     # Load uinput module
     if not Path('/dev/uinput').exists():
@@ -1648,51 +1825,34 @@ def setup_permissions():
         import time
         time.sleep(2)
 
-    # Create udev rule.
-    # On modern systemd the active-session user already gets /dev/uinput via a
-    # `uaccess` ACL (so user-scope ydotoold runs rootless without this). This rule
-    # is a stable fallback: uaccess only covers the *active* session. The `input`
-    # group is needed mainly for the global hotkey, which reads /dev/input/event*
-    # via evdev (no uaccess ACL there) — not for the ydotool paste path.
-    udev_rule = _select_uinput_rule()
+    # Two rules. The uaccess rule gives the active session /dev/uinput at once,
+    # so the private ydotoold types with no group and no logout. The group rule
+    # is the fallback where logind does not see an active session. The input
+    # group itself is for the evdev hotkey, which reads /dev/input/event*.
     udev_rule_created = False
-    if not udev_rule.exists():
-        log_info("Creating udev rule...")
-        rule_content = UINPUT_RULE_CONTENT
+    for udev_rule, rule_content in ((UACCESS_RULE_PATH, UACCESS_RULE_CONTENT),
+                                    (_select_uinput_rule(), UINPUT_RULE_CONTENT)):
+        if udev_rule.exists():
+            continue
+        log_info(f"Creating udev rule {udev_rule.name}...")
         try:
-            result = run_sudo_command(['tee', str(udev_rule)], input_data=rule_content.encode(), check=False)
-            if result.returncode == 0:
-                # The rule exists and works; failing to record ownership is not a
-                # failed rule. Unmanaged uninstall reads this receipt too, so record
-                # it regardless of whether a managed generation is active.
-                try:
-                    try:
-                        from ..managed_install import record_ownership, digest
-                    except ImportError:
-                        from managed_install import record_ownership, digest
-                    if not record_ownership('permission', {'kind': 'rule', 'path': str(udev_rule),
-                                                           'added': True, 'sha256': digest(udev_rule)}):
-                        raise record_ownership.last_error
-                except (OSError, ValueError, TypeError, ImportError) as exc:
-                    log_warning(f'Created the udev rule but could not record ownership: {exc}')
+            if _write_udev_rule(udev_rule, rule_content):
                 log_success("udev rule created")
                 udev_rule_created = True
             else:
-                log_warning(f"Failed to create udev rule (exit code {result.returncode})")
-                log_info("You may need to run manually: sudo tee /etc/udev/rules.d/99-hyprwhspr-uinput.rules")
                 any_failures = True
         except Exception as e:
             log_warning(f"Failed to create udev rule: {e}")
             any_failures = True
-    else:
-        log_info("udev rule already exists")
+    if not udev_rule_created:
+        log_info("udev rules already exist")
 
     # Reload udev when this run changed the rules, or when /dev/uinput is still
-    # not writable. udev only applies GROUP=/MODE= on a device event, so a rule
-    # left by an earlier failed run — or written by hand, as the hint above asks
-    # — does nothing for the already-present node until it is re-triggered. This
-    # is the documented repair path ("re-run hyprwhspr setup"), so it must not be
-    # skipped just because the rule file happens to exist.
+    # not writable. udev only applies GROUP=/MODE=/uaccess on a device event, so
+    # a rule left by an earlier failed run — or written by hand, as the hint
+    # above asks — does nothing for the already-present node until it is
+    # re-triggered. This is the documented repair path ("re-run hyprwhspr
+    # setup"), so it must not be skipped just because the rule file exists.
     uinput_device = Path('/dev/uinput')
     if udev_rule_created or (uinput_device.exists() and not os.access(uinput_device, os.W_OK)):
         try:
@@ -1714,4 +1874,8 @@ def setup_permissions():
 
     if any_failures:
         log_warning("Some permission setup commands failed. You may need to run them manually as root.")
-    log_warning("You may need to log out/in for new group memberships to apply")
+        if issues is not None:
+            issues.append('Resolve the permission errors above, then rerun: hyprwhspr setup')
+    if relogin_needed:
+        log_warning("Log out and back in so the input group applies; the shortcut needs it")
+    return relogin_needed

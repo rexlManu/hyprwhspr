@@ -12,12 +12,19 @@ def resolve_model(settings, explicit=None):
     return model, settings.get('onnx_asr_quantization', 'int8'), settings.get('onnx_asr_use_vad', True)
 
 
+def clean_vad_batch_size(value):
+    """onnx_asr_vad_batch_size as onnx-asr needs it: a whole number, at least 1."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 1
+    return max(1, value)
+
+
 def effective_quantization(model, quantization):
     """Orukeet ships only int8 files, whatever onnx_asr_quantization says."""
     return 'int8' if model == 'orukeet' else quantization
 
 
-def load_model(model, quantization='int8', use_vad=True, *, offline=False, repair=False):
+def load_model(model, quantization='int8', use_vad=True, *, vad_batch_size=1, offline=False, repair=False):
     import onnx_asr
     quantization = effective_quantization(model, quantization)
     if model == 'orukeet':
@@ -31,8 +38,44 @@ def load_model(model, quantization='int8', use_vad=True, *, offline=False, repai
         loaded = onnx_asr.load_model(model, quantization=quantization)
     else:
         loaded = onnx_asr.load_model(model)
-    vad_model = loaded.with_vad(onnx_asr.load_vad('silero')) if use_vad else None
+    # One segment per inference by default. onnx-asr's own default of 8 pads
+    # segments to the longest and runs them together; a 2-minute dictation then
+    # peaks near 4 GB, which ONNX Runtime's arena keeps until unload (#302).
+    # Batching is only faster on long GPU recordings, by roughly 10%.
+    vad_model = _with_vad(loaded, onnx_asr.load_vad('silero'), vad_batch_size) if use_vad else None
     return loaded, vad_model
+
+
+def _with_vad(loaded, vad, batch_size):
+    try:
+        return loaded.with_vad(vad, batch_size=batch_size)
+    except TypeError:
+        # onnx-asr 0.13 takes the batch size per recognize() call (#322).
+        return _BatchedVad(loaded.with_vad(vad), batch_size)
+
+
+class _BatchedVad:
+    def __init__(self, model, batch_size):
+        self._model = model
+        self._batch_size = batch_size
+
+    def recognize(self, *args, **kwargs):
+        return self._model.recognize(*args, batch_size=self._batch_size, **kwargs)
+
+
+def active_provider(model):
+    """The execution provider a loaded model runs on, or None if it can't be read.
+
+    onnx-asr keeps its ONNX Runtime session on private attributes, so this is
+    best effort and only feeds the load log.
+    """
+    try:
+        asr = model.asr
+        session = getattr(asr, '_encoder', None) or getattr(asr, '_model', None)
+        provider = session.get_providers()[0]
+        return provider if isinstance(provider, str) else None
+    except Exception:
+        return None
 
 
 def prepare(selection, offline):

@@ -9,6 +9,7 @@ resolve to this class; the build variant decides the compute device.
 import os
 import re
 import shutil
+import shlex
 import sys
 import time
 from contextlib import contextmanager
@@ -21,19 +22,25 @@ except ImportError:
 
 try:
     from ..dependencies import require_package
+    from ..installation import is_nix_install, repair_hint
     from ..text_script import join_segments
 except ImportError:
     from dependencies import require_package
+    from installation import is_nix_install, repair_hint
     from text_script import join_segments
 
 np = require_package('numpy')
 
 try:
     from ..backend_utils import normalize_backend, vulkaninfo_has_hardware_gpu
-    from ..backend_installer import PYWHISPERCPP_MODELS_DIR, VAD_MODEL_FILENAME, download_vad_model
+    from ..backend_installer import (PYWHISPERCPP_MODELS_DIR, VAD_MODEL_FILENAME,
+                                     download_vad_model, check_model_validity,
+                                     check_vad_model_validity)
 except ImportError:
     from backend_utils import normalize_backend, vulkaninfo_has_hardware_gpu
-    from backend_installer import PYWHISPERCPP_MODELS_DIR, VAD_MODEL_FILENAME, download_vad_model
+    from backend_installer import (PYWHISPERCPP_MODELS_DIR, VAD_MODEL_FILENAME,
+                                   download_vad_model, check_model_validity,
+                                   check_vad_model_validity)
 
 from .base import TranscriptionBackend
 
@@ -49,6 +56,7 @@ class PywhispercppBackend(TranscriptionBackend):
         super().__init__(manager)
         # Backend-specific attributes (pywhispercpp only)
         self._pywhisper_model = None
+        self.model_load_error = None
 
     def initialize(self) -> bool:
         """Initialize local pywhispercpp backend"""
@@ -59,16 +67,9 @@ class PywhispercppBackend(TranscriptionBackend):
 
         try:
             # Validate model file exists before attempting to load
-            models_dir = PYWHISPERCPP_MODELS_DIR
-            model_file = models_dir / f"ggml-{self.current_model}.bin"
-
-            if not model_file.exists():
-                # Try English-only variant
-                if not self.current_model.endswith('.en'):
-                    model_file = models_dir / f"ggml-{self.current_model}.en.bin"
-
-            if not model_file.exists():
-                log(f"[ERROR] Model file not found: {model_file}")
+            if not self._validate_model_file(self.current_model):
+                model_file = PYWHISPERCPP_MODELS_DIR / f"ggml-{self.current_model}.bin"
+                log(f"[ERROR] Model file missing or invalid: {model_file}")
                 log(f"[ERROR] Download with: hyprwhspr model download {self.current_model}")
                 return False
 
@@ -87,7 +88,7 @@ class PywhispercppBackend(TranscriptionBackend):
             log("")
             log("ERROR: pywhispercpp is not installed or incompatible.")
             log(f"Import error: {e}")
-            log("Run: hyprwhspr setup to configure a backend.")
+            log(repair_hint("Run: hyprwhspr setup to configure a backend."))
 
             log("")
             return False
@@ -108,7 +109,7 @@ class PywhispercppBackend(TranscriptionBackend):
 
         strategy_int = 1 if self.config.get_setting('sampling_strategy', 'beam_search') == 'beam_search' else 0
         kwargs = {
-            'model': model_name,
+            'model': self._model_arg(model_name),
             'n_threads': n_threads,
             'params_sampling_strategy': strategy_int,
             'redirect_whispercpp_logs_to': None,
@@ -133,7 +134,7 @@ class PywhispercppBackend(TranscriptionBackend):
     def _resolve_vad_model(self):
         """Path to the Silero VAD model, auto-downloading if missing; None on failure"""
         vad_file = PYWHISPERCPP_MODELS_DIR / VAD_MODEL_FILENAME
-        if not vad_file.exists():
+        if not check_vad_model_validity(vad_file):
             log("[BACKEND] Downloading Silero VAD model (~1MB)")
             if not download_vad_model():
                 log("[BACKEND] WARNING: VAD model download failed - continuing without VAD")
@@ -147,6 +148,8 @@ class PywhispercppBackend(TranscriptionBackend):
         then verifies hardware availability. Falls back to hardware-only
         detection if package detection fails.
         """
+        if is_nix_install():
+            return "CPU"
         import subprocess
 
         # First, check which pywhispercpp package is actually installed
@@ -173,7 +176,7 @@ class PywhispercppBackend(TranscriptionBackend):
                     if result.returncode == 0:
                         installed_package = pkg_name
                         break
-                except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+                except Exception:
                     # pacman not available or error - will fall back to hardware detection
                     break
             
@@ -191,7 +194,7 @@ class PywhispercppBackend(TranscriptionBackend):
                             return "CUDA (NVIDIA)"
                         else:
                             return "CUDA (NVIDIA) - hardware unavailable"
-                    except (subprocess.TimeoutExpired, Exception):
+                    except Exception:
                         return "CUDA (NVIDIA) - hardware check failed"
                 else:
                     return "CUDA (NVIDIA) - hardware not detected"
@@ -209,7 +212,7 @@ class PywhispercppBackend(TranscriptionBackend):
                             return "ROCm (AMD)"
                         else:
                             return "ROCm (AMD) - hardware unavailable"
-                    except (subprocess.TimeoutExpired, Exception):
+                    except Exception:
                         return "ROCm (AMD) - hardware check failed"
                 else:
                     return "ROCm (AMD) - hardware not detected"
@@ -232,7 +235,7 @@ class PywhispercppBackend(TranscriptionBackend):
                                            timeout=2)
                     if result.returncode == 0:
                         return "CUDA (NVIDIA)"
-                except (subprocess.TimeoutExpired, Exception):
+                except Exception:
                     pass
         elif backend_config in ['amd', 'vulkan']:
             # Check for Vulkan first (new default for AMD/Intel)
@@ -245,7 +248,7 @@ class PywhispercppBackend(TranscriptionBackend):
                         summary = result.stdout.decode('utf-8', errors='replace') if isinstance(result.stdout, bytes) else result.stdout
                         if vulkaninfo_has_hardware_gpu(summary):
                             return "Vulkan (AMD/Intel)"
-                except (subprocess.TimeoutExpired, Exception):
+                except Exception:
                     pass
             # Fallback: check for ROCm (backward compatibility)
             if shutil.which('rocm-smi') or os.path.exists('/opt/rocm'):
@@ -255,7 +258,7 @@ class PywhispercppBackend(TranscriptionBackend):
                                            timeout=2)
                     if result.returncode == 0:
                         return "ROCm (AMD)"
-                except (subprocess.TimeoutExpired, Exception):
+                except Exception:
                     pass
         elif backend_config == 'cpu':
             return "CPU"
@@ -269,7 +272,7 @@ class PywhispercppBackend(TranscriptionBackend):
                                        timeout=2)
                 if result.returncode == 0:
                     return "CUDA (NVIDIA) - package unknown"
-            except (subprocess.TimeoutExpired, Exception):
+            except Exception:
                 pass
 
         # Check AMD ROCm - verify it actually works
@@ -280,7 +283,7 @@ class PywhispercppBackend(TranscriptionBackend):
                                        timeout=2)
                 if result.returncode == 0:
                     return "ROCm (AMD) - package unknown"
-            except (subprocess.TimeoutExpired, Exception):
+            except Exception:
                 pass
 
         # Check Vulkan
@@ -422,23 +425,37 @@ class PywhispercppBackend(TranscriptionBackend):
             traceback.print_exc()
             return ""
 
+    @staticmethod
+    def _model_files(model_name: str):
+        """Installed files for model_name: multilingual first, then English-only."""
+        names = (f"ggml-{model_name}.bin", f"ggml-{model_name}.en.bin")
+        return [PYWHISPERCPP_MODELS_DIR / n for n in names if (PYWHISPERCPP_MODELS_DIR / n).is_file()]
+
+    def _model_arg(self, model_name: str) -> str:
+        """Use a verified local file; never let pywhispercpp download in-place."""
+        self.model_load_error = None
+        exact = PYWHISPERCPP_MODELS_DIR / f"ggml-{model_name}.bin"
+        if check_model_validity(exact):
+            return str(exact)
+        english = PYWHISPERCPP_MODELS_DIR / f"ggml-{model_name}.en.bin"
+        language = (self.config.get_setting('language', None) or '').lower()
+        if language.startswith('en') and check_model_validity(english):
+            log(f"[BACKEND] Using English-only {english.name} for model '{model_name}'")
+            return str(english)
+        reason = "is damaged or incomplete" if exact.exists() else "is not downloaded yet"
+        self.model_load_error = (
+            f"Speech model '{model_name}' {reason}. "
+            f"Let any download finish, or run: hyprwhspr model download {shlex.quote(model_name)}\n"
+            "Then record to retry.")
+        raise FileNotFoundError(self.model_load_error)
+
     def _validate_model_file(self, model_name: str) -> bool:
-        """Validate that model file exists and is not corrupted"""
-        models_dir = PYWHISPERCPP_MODELS_DIR
-
-        # Check for both multilingual and English-only versions
-        model_files = [
-            models_dir / f"ggml-{model_name}.bin",
-            models_dir / f"ggml-{model_name}.en.bin"
-        ]
-
-        for model_file in model_files:
-            if model_file.exists():
-                # Basic size check (>10MB for any valid model)
-                if model_file.stat().st_size > 10000000:
-                    return True
-
-        return False
+        """Validate the actual file selected for this language."""
+        try:
+            self._model_arg(model_name)
+            return True
+        except (OSError, ValueError):
+            return False
 
     def _cleanup_model(self) -> None:
         """Safely cleanup existing model instance - GPU-safe approach"""

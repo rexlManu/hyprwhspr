@@ -10,7 +10,12 @@ unset PYTHONHOME
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname $(readlink -f "$0"))" && pwd)"
 PACKAGE_ROOT="$(dirname "$SCRIPT_DIR")"
-if [[ -f "$PACKAGE_ROOT/release.json" && -x "${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/launcher" ]]; then
+# The Nix wrapper's variables reach every child process, such as the editor
+# from config edit; honor them only in the package that set them.
+if [[ "${HYPRWHSPR_INSTALL_METHOD:-}" == nix && "$(readlink -f "${HYPRWHSPR_NIX_ROOT:-/nonexistent}")" != "$(readlink -f "$PACKAGE_ROOT")" ]]; then
+    unset HYPRWHSPR_INSTALL_METHOD HYPRWHSPR_BACKEND_ENV HYPRWHSPR_NIX_ROOT PYTHONNOUSERSITE
+fi
+if [[ "${HYPRWHSPR_INSTALL_METHOD:-}" != nix && -f "$PACKAGE_ROOT/release.json" && -x "${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/launcher" ]]; then
     exec "${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/launcher" "$@"
 fi
 
@@ -34,7 +39,7 @@ export HYPRWHSPR_ROOT="$PACKAGE_ROOT"
 export PYTHONPATH="$LIB_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 # Find system Python, avoiding mise/pyenv/asdf/homebrew managed versions
-# CLI commands use system Python since deps are installed via package manager
+# By default, CLI commands use system Python for package-manager dependencies
 SYSTEM_PYTHON_CANDIDATES=(
     /usr/bin/python3
     /usr/bin/python
@@ -44,12 +49,12 @@ SYSTEM_PYTHON_CANDIDATES=(
     /usr/local/bin/python
 )
 
-# hyprwhspr requires 3.11-3.14, matching managed_install.interpreter(),
+# hyprwhspr requires 3.11-3.15, matching managed_install.interpreter(),
 # scripts/install.sh and scripts/managed-launcher.sh. Reject older interpreters
 # here so the user gets this message instead of an AttributeError from
 # hashlib.file_digest deeper in the CLI.
 supported_python() {
-    "$1" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)' 2>/dev/null
+    "$1" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 15) else 1)' 2>/dev/null
 }
 
 get_system_python() {
@@ -74,12 +79,29 @@ get_system_python() {
     return 1
 }
 
-# Always use system Python for CLI commands
+# Source checkouts may use an activated development environment inside the checkout.
+CHECKOUT_PYTHON=""
+if [[ -e "$PACKAGE_ROOT/.git" && -f "$PACKAGE_ROOT/lib/cli.py" \
+    && ! -f "$PACKAGE_ROOT/release.json" && -n "${VIRTUAL_ENV:-}" \
+    && -x "$VIRTUAL_ENV/bin/python" \
+    && "$(readlink -f "$VIRTUAL_ENV")" == "$(readlink -f "$PACKAGE_ROOT")"/* ]] \
+    && supported_python "$VIRTUAL_ENV/bin/python"; then
+    CHECKOUT_PYTHON="$VIRTUAL_ENV/bin/python"
+fi
+
+# Otherwise use system Python for CLI commands
 # Dependencies (python-rich, etc.) are installed via package manager to system site-packages
 # This avoids issues with mise/pyenv/asdf hijacking python3 to a version without those deps
-CLI_PYTHON="$(get_system_python)"
+if [[ "${HYPRWHSPR_INSTALL_METHOD:-}" == nix ]]; then
+    CLI_PYTHON="${HYPRWHSPR_BACKEND_ENV:?Nix Python environment is missing}/bin/python"
+    export PYTHONNOUSERSITE=1
+elif [[ -n "$CHECKOUT_PYTHON" ]]; then
+    CLI_PYTHON="$CHECKOUT_PYTHON"
+else
+    CLI_PYTHON="$(get_system_python)"
+fi
 if [[ -z "$CLI_PYTHON" ]]; then
-    echo "Error: No supported system Python found (need 3.11-3.14)." >&2
+    echo "Error: No supported system Python found (need 3.11-3.15)." >&2
     echo "hyprwhspr requires system Python with distro packages (python-rich, etc.)." >&2
     echo "Install a supported Python via your package manager, for example:" >&2
     echo "  pacman -S python     apt install python3.12     dnf install python3.12" >&2
@@ -88,6 +110,11 @@ fi
 
 # Find venv Python (for main app execution)
 VENV_PYTHON="${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/venv/bin/python"
+if [[ "${HYPRWHSPR_INSTALL_METHOD:-}" == nix ]]; then
+    VENV_PYTHON="$CLI_PYTHON"
+elif [[ -n "$CHECKOUT_PYTHON" ]]; then
+    VENV_PYTHON="$CHECKOUT_PYTHON"
+fi
 PYTHON_CMD="$VENV_PYTHON"
 
 require_app_venv() {
@@ -125,9 +152,14 @@ if [[ "$1" =~ ^(update|setup|install|config|waybar|noctalia|systemd|status|model
   exec "$CLI_PYTHON" -B "$LIB_DIR/cli.py" "$@"
 fi
 
-# The service always runs in the environment created by setup. Falling back to
+# Run in the selected app environment. Falling back to
 # system Python turns an incomplete installation into misleading import errors.
 require_app_venv
+
+# The Nix wrapper supplies the complete CPU runtime and library environment.
+if [[ "${HYPRWHSPR_INSTALL_METHOD:-}" == nix ]]; then
+    exec "$PYTHON_CMD" -B "$LIB_DIR/main.py" "$@"
+fi
 
 # Set up CUDA library path if CUDA is installed
 if [ -d "/opt/cuda" ]; then

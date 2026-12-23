@@ -46,8 +46,19 @@ try:
 except ImportError:
     from session_environment import classify_display_environment
 
+try:
+    from ..installation import input_group_hint, is_nix_install, repair_hint
+except ImportError:
+    from installation import input_group_hint, is_nix_install, repair_hint
+
 from ._shared import (HYPRWHSPR_ROOT, SERVICE_NAME, _check_ydotool_version,
-                      _is_niri_session, _validate_hyprwhspr_root)
+                      _is_gnome_or_mutter_session, _is_niri_session,
+                      _validate_hyprwhspr_root)
+
+try:
+    from ..sway_focus import is_sway_session
+except ImportError:
+    from sway_focus import is_sway_session
 
 
 def _has_non_ydotool_injection_path() -> bool:
@@ -55,7 +66,8 @@ def _has_non_ydotool_injection_path() -> bool:
     session_type = os.environ.get('XDG_SESSION_TYPE', '').lower()
     if session_type == 'x11':
         return shutil.which('xdotool') is not None
-    if shutil.which('wtype') is not None:
+    # Mutter blocks wtype, so GNOME Wayland still needs ydotool.
+    if shutil.which('wtype') is not None and not _is_gnome_or_mutter_session():
         return True
     if shutil.which('hyprctl') is None:
         return False
@@ -99,9 +111,39 @@ def _validate_uinput_access(ydotool_available: bool) -> bool:
         log_warning(f"⚠ {message} Other detected injection paths remain available.")
     else:
         log_warning(f"⚠ {message} No other injection path was detected.")
-    print("  Run 'hyprwhspr setup' to configure uinput permissions.")
-    print("  If you were just added to the input group, log out and back in (or reboot) so membership becomes active.")
+    if is_nix_install():
+        print(f"  Add your user to the input group: {input_group_hint()}")
+    else:
+        print("  Run 'hyprwhspr setup' to configure uinput permissions.")
+    print("  Still blocked after setup? Log out and back in (or reboot).")
     return not required
+
+
+def _validate_paste_injection(ydotool_ok: bool, ydotool_version: str, ydotool_msg: str) -> bool:
+    """Whether this session has a usable paste path.
+
+    ydotool is the universal fallback, not a requirement. X11 has xdotool,
+    Wayland desktops have wtype or the compositor's own dispatcher, and those
+    paths paste without ydotool. Missing or outdated ydotool is only fatal
+    when it is the sole detected option.
+    """
+    if ydotool_ok:
+        log_success(f"✓ {ydotool_msg}")
+        return True
+    if _has_non_ydotool_injection_path():
+        log_info(f"ℹ {ydotool_msg}; using the session's native paste backend")
+        return True
+    if ydotool_version:
+        log_error(f"✗ {ydotool_msg}")
+        log_error("  Paste injection will output garbage with this version.")
+        log_error("  Ubuntu/Debian users: Run scripts/install-deps.sh to fix this,")
+        log_error("  or manually install ydotool 1.0+ from Debian backports:")
+        log_error("  wget https://deb.debian.org/debian/pool/main/y/ydotool/ydotool_1.0.4-2~bpo13+1_amd64.deb")
+        log_error("  sudo dpkg -i ydotool_1.0.4-2~bpo13+1_amd64.deb")
+    else:
+        log_error(f"✗ {ydotool_msg}")
+        log_error("  ydotool is required for paste injection.")
+    return False
 
 
 # ==================== Backend Management Commands ====================
@@ -463,6 +505,8 @@ def _reinstall_configured_dependencies(config_manager, configured_backend: str) 
     """Repair the configured dependency family through its normal transaction."""
     if configured_backend == 'pywhispercpp':
         installed = get_state('installed_backend')
+        if installed == 'rocm':
+            installed = 'amd'
         configured_backend = installed if installed in LOCAL_INSTALL_BACKENDS else 'cpu'
 
     if configured_backend in LOCAL_INSTALL_BACKENDS:
@@ -638,6 +682,30 @@ def state_reset_command(remove_all: bool = False):
     return True
 
 
+def _report_compositor_ipc_environment(env_output: str) -> None:
+    """Warn when the service would miss the compositor socket it needs.
+
+    Sway first: is_sway_session already outranks a leftover NIRI_SOCKET,
+    while _is_niri_session trusts any.
+    """
+    if is_sway_session():
+        if 'SWAYSOCK=' in env_output:
+            log_success("✓ SWAYSOCK set in systemd user environment")
+        else:
+            log_warning("⚠ SWAYSOCK not found in systemd user environment")
+            print("  Without it, Sway paste may not run. Run inside Sway:")
+            print("    systemctl --user import-environment SWAYSOCK XDG_CURRENT_DESKTOP")
+            print("    systemctl --user restart hyprwhspr.service")
+    elif _is_niri_session():
+        if 'NIRI_SOCKET=' in env_output:
+            log_success("✓ NIRI_SOCKET set in systemd user environment")
+        else:
+            log_warning("⚠ NIRI_SOCKET not found in systemd user environment")
+            print("  Niri window detection needs NIRI_SOCKET in the systemd user environment.")
+            print("  Add to your Niri startup config:")
+            print("    spawn-at-startup \"dbus-update-activation-environment\" \"--systemd\" \"WAYLAND_DISPLAY\" \"XDG_CURRENT_DESKTOP\" \"NIRI_SOCKET\"")
+
+
 def validate_command():
     """Validate installation"""
     log_info("Validating installation...")
@@ -794,33 +862,23 @@ def validate_command():
         else:
             log_warning("⚠ pywhispercpp not available")
             print("")
-            print("To use local transcription, run: hyprwhspr setup")
-            print("This will install the backend (CPU/NVIDIA/AMD) of your choice.")
-            print("(or use REST API backend by setting 'transcription_backend': 'rest-api' in config.json)")
+            print(repair_hint(
+                "To use local transcription, run: hyprwhspr setup\n"
+                "This will install the backend (CPU/NVIDIA/AMD) of your choice.\n"
+                "(or use REST API backend by setting 'transcription_backend': 'rest-api' in config.json)"))
             print("")
         
-        # Check base model (only for pywhispercpp backends)
-        model_file = PYWHISPERCPP_MODELS_DIR / 'ggml-base.bin'
+        model_name = ConfigManager(verbose=False).get_setting('model', 'base') or 'base'
+        model_file = PYWHISPERCPP_MODELS_DIR / f'ggml-{model_name}.bin'
         if model_file.exists():
-            log_success(f"✓ Base model exists: {model_file}")
+            log_success(f"✓ Model exists: {model_file}")
         else:
-            log_warning(f"⚠ Base model missing: {model_file}")
+            log_warning(f"⚠ Model missing: {model_file}")
+            print(f"  Download it with: hyprwhspr model download {model_name}")
 
-    # Check ydotool version (required for paste injection)
+    # Paste injection: ydotool is the fallback, not the only supported path.
     ydotool_ok, ydotool_version, ydotool_msg = _check_ydotool_version()
-    if ydotool_ok:
-        log_success(f"✓ {ydotool_msg}")
-    elif ydotool_version:
-        log_error(f"✗ {ydotool_msg}")
-        log_error("  Paste injection will output garbage with this version.")
-        log_error("  Ubuntu/Debian users: Run scripts/install-deps.sh to fix this,")
-        log_error("  or manually install ydotool 1.0+ from Debian backports:")
-        log_error("  wget http://deb.debian.org/debian/pool/main/y/ydotool/ydotool_1.0.4-2~bpo13+1_amd64.deb")
-        log_error("  sudo dpkg -i ydotool_1.0.4-2~bpo13+1_amd64.deb")
-        all_ok = False
-    else:
-        log_error(f"✗ {ydotool_msg}")
-        log_error("  ydotool is required for paste injection.")
+    if not _validate_paste_injection(ydotool_ok, ydotool_version, ydotool_msg):
         all_ok = False
 
     if not _validate_uinput_access(ydotool_ok):
@@ -831,14 +889,14 @@ def validate_command():
     # re-import here used to fail silently and skip this whole check)
     try:
         config = ConfigManager()
-        use_hypr_bindings = config.get_setting('use_hypr_bindings', False)
+        external_bindings = config.get_setting('external_bindings', False)
         grab_keys = config.get_setting('grab_keys', False)
 
-        if use_hypr_bindings:
-            log_info("ℹ Using Hyprland compositor bindings (evdev disabled)")
+        if external_bindings:
+            log_info("ℹ Using external bindings (evdev disabled)")
             if grab_keys:
-                log_warning("⚠ Warning: use_hypr_bindings=true but grab_keys=true")
-                log_warning("  Recommendation: Set grab_keys=false when using compositor bindings")
+                log_warning("⚠ Warning: external_bindings=true but grab_keys=true")
+                log_warning("  Recommendation: Set grab_keys=false when using external bindings")
     except Exception:
         pass  # Config validation is optional, don't fail if it errors
 
@@ -882,14 +940,7 @@ def validate_command():
                 print("  Hyprland example:")
                 print("    exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE")
 
-        if _is_niri_session():
-            if 'NIRI_SOCKET=' in env_output:
-                log_success("✓ NIRI_SOCKET set in systemd user environment")
-            else:
-                log_warning("⚠ NIRI_SOCKET not found in systemd user environment")
-                print("  Niri window detection needs NIRI_SOCKET in the systemd user environment.")
-                print("  Add to your Niri startup config:")
-                print("    spawn-at-startup \"dbus-update-activation-environment\" \"--systemd\" \"WAYLAND_DISPLAY\" \"XDG_CURRENT_DESKTOP\" \"NIRI_SOCKET\"")
+        _report_compositor_ipc_environment(env_output)
     except Exception:
         pass
 

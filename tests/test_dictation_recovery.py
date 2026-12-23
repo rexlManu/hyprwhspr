@@ -23,7 +23,7 @@ class DictationRecoveryTests(unittest.TestCase):
         clipboard = {'text': b'original'}
         callbacks = []
 
-        def write(data):
+        def write(data, mime_type=None):
             clipboard['text'] = data
             return True, None
 
@@ -124,7 +124,7 @@ class DictationRecoveryTests(unittest.TestCase):
                 raise RuntimeError('test did not release restore')
             return b'retained'
 
-        def write(data):
+        def write(data, mime_type=None):
             writes.append(data)
             return True, None
 
@@ -163,11 +163,12 @@ class DictationRecoveryTests(unittest.TestCase):
             self.assertEqual(injector.inject_text('raw'), InjectionOutcome.FAILED)
             self.assertTrue(injector.recover_last('copy_last')[0])
             self.assertFalse(injector.recover_last('paste_last')[0])
-            preprocess.assert_called_once_with('raw')
+            preprocess.assert_called_once_with('raw', context=None)
             hook.assert_called_once()
             copy.assert_called_once_with('Café 東京')
-            paste.assert_has_calls([mock.call('Café 東京', 'ctrl+v', False, True),
-                                   mock.call('Café 東京', 'ctrl+v', False, False)])
+            paste.assert_has_calls([
+                mock.call('Café 東京', 'ctrl+v', False, True, stream=None, expected_window={}),
+                mock.call('Café 東京', 'ctrl+v', False, False, stream=None, expected_window={})])
 
     def test_replacement_empty_filtered_and_consumed_results(self):
         injector = make_injector()
@@ -193,7 +194,7 @@ class DictationRecoveryTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def deliver(text, *args):
+        def deliver(text, *args, **kwargs):
             started.set()
             return release.wait(2)
 
@@ -269,7 +270,7 @@ class DictationRecoveryTests(unittest.TestCase):
                     mock.patch.object(injector, '_restore_clipboard'),
                     mock.patch.object(injector, '_send_enter_if_auto_submit') as enter,
                     mock.patch('text_injector.time.sleep'),
-                    mock.patch('text_injector.subprocess.run', return_value=mock.Mock(returncode=0, stdout=b'')),
+                    mock.patch('text_injector.subprocess.run', return_value=mock.Mock(returncode=0, stdout=b'', stderr=b'')),
                 ):
                     self.assertTrue(injector.recover_last('paste_last')[0])
                     self.assertEqual(type_text.called, direct)

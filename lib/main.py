@@ -17,6 +17,10 @@ from pathlib import Path
 # Recovery dispatch must precede optional runtime imports.
 if __name__ == '__main__' and (sys.argv[1:2] == ['update'] or sys.argv[1:3] in (['install', 'repair'], ['install', 'status'])):
     sys.path.insert(0, str(Path(__file__).parent / 'src'))
+    # Recovery must still work in an incomplete payload with only this entry
+    # point and managed_install.py present; do not import runtime helpers here.
+    if os.environ.get('HYPRWHSPR_INSTALL_METHOD') == 'nix':
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).parent / 'cli.py')] + sys.argv[1:])
     from managed_install import main as lifecycle_main
     raise SystemExit(lifecycle_main(sys.argv[1:]))
 
@@ -63,7 +67,6 @@ sys.path.insert(0, str(src_path))
 
 # Lock file for preventing multiple instances
 _lock_file = None
-_lock_file_path = None
 
 from config_manager import ConfigManager
 from audio_capture import AudioCapture
@@ -95,6 +98,15 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
 
         # Initialize core components
         self.config = ConfigManager()
+        # Some backends import the module as src.desktop_notify: a second
+        # module object, with its own provider.
+        for module_name in ('desktop_notify', 'src.desktop_notify'):
+            try:
+                import importlib
+                importlib.import_module(module_name).set_level_provider(
+                    lambda: self.config.get_setting('notification_level', 'all'))
+            except Exception:
+                pass
 
         # Initialize audio capture with configured device
         audio_device_id = self.config.get_setting('audio_device_id', None)
@@ -114,10 +126,12 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         self.global_shortcuts = None
         self.secondary_shortcuts = None
         self._cancel_shortcuts = None
+        self._hyprland_cancel_key = None
 
         # Application state
         self.is_recording = False
         self._current_language_override = None  # Language override for current recording session
+        self._current_processing_context = None
         self.is_processing = False
         self._file_transcription_active = False
         # Long-form keeps its own state machine, so it claims this flag under
@@ -128,13 +142,14 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         # Covers the short stop-recording window before _process_audio claims
         # is_processing, so file requests cannot steal the backend in between.
         self._recording_finalizing = threading.Event()
+        # This recording's live typing (realtime_live_typing), or None
+        self._live_typing = None
         self.audio_level_thread = None
         self._audio_level_stop = threading.Event()  # Signals audio level thread to exit immediately
         self.recovery_attempted = threading.Event()  # Thread-safe flag: track if recovery was attempted for current error state
         self.last_recovery_time = 0.0  # Track when recovery last completed (for cooldown)
         self._last_mic_error_log_time = 0.0  # Track when we last logged mic error (prevent duplicates)
         self._last_mic_error_message = None  # Last mic error message (dedupe identical repeats only)
-        self._mic_error_nid = None  # Desktop notification id for coalescing mic-error banners
         self._mic_disconnected = False  # Track if microphone was disconnected via hotplug event
         self._last_hotplug_add_time = float('-inf')  # Track last USB add event (for debouncing multiple events)
         
@@ -144,6 +159,8 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         self._playback_session = None
         self._recording_session = None
         self._recording_starting = False
+        # A stall already told the user; the wedge restart that follows stays quiet
+        self._stall_notified = False
         self._start_settled = threading.Event()
         self._start_settled.set()
         self._start_owner = None
@@ -164,6 +181,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
 
         # Lock for recovery result writes (prevents race conditions when multiple threads write results)
         self._recovery_result_lock = threading.Lock()
+        self._recovery_episode_guard = threading.Lock()
 
         # Cancel pending delayed-hide from _show_result_and_hide when a new recording starts
         self._cancel_pending_hide = False
@@ -184,6 +202,14 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         # Set when a start was refused while loading; the next successful init
         # announces Ready even if it was quick
         self._notify_when_ready = False
+        # Idle unload (model_idle_unload_minutes): when the model was last seen
+        # in use, whether the timer (not the user) unloaded it, and whether a
+        # reload for the next recording is already under way
+        self._model_idle_since = None
+        self._model_idle_unloaded = False
+        self._model_waking = False
+        self._model_wake_done = threading.Event()  # clear while that reload runs
+        self._model_wake_done.set()
 
         self._recording_control_server = RecordingControlServer(
             fifo_path=RECORDING_CONTROL_FILE,
@@ -238,6 +264,11 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
             show_mic_osd=self._show_mic_osd,
             hide_mic_osd=self._hide_mic_osd,
             show_result_and_hide=self._show_result_and_hide,
+            result_generation=lambda: getattr(self, '_osd_generation', 0),
+            notify_problem=lambda message: self._notify_user(
+                "hyprwhspr", message, urgency="critical", kind="action",
+                slot="longform", retained=True),
+            clear_problem=lambda: self._clear_alert("longform"),
             write_recording_status=self._write_recording_status,
             set_processing=self._set_longform_processing,
             claim_recording=self._claim_longform_recording,
@@ -268,10 +299,28 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         self._recording_control_server.prepare_fifo()
 
         # Pre-initialize mic-osd daemon (eliminates latency on recording)
+        self._init_mic_osd()
+
+        if hasattr(self.whisper_manager, 'set_realtime_partial_callback'):
+            self.whisper_manager.set_realtime_partial_callback(self._set_mic_osd_preview_text)
+        if hasattr(self.whisper_manager, 'set_realtime_live_listener'):
+            self.whisper_manager.set_realtime_live_listener(self._on_live_text)
+        if hasattr(self.whisper_manager, 'set_realtime_connection_listener'):
+            self.whisper_manager.set_realtime_connection_listener(self._on_realtime_connection)
+
+        # Set up global shortcuts (needed for headless operation)
+        self._setup_global_shortcuts()
+        self._setup_hyprland_cancel_key()
+
+        # Publish the system tray icon
+        self._setup_tray_icon()
+
+    def _init_mic_osd(self):
+        """Choose and start the recording-status presenter."""
         self._mic_osd_runner = None
         if self.config.get_setting('mic_osd_enabled', True):
             try:
-                from mic_osd import MicOSDRunner, NotificationPresenter
+                from mic_osd import MicOSDRunner, NotificationPresenter, assess_overlay
                 def _use_notification_status(reason: str):
                     if _looks_like_wlroots_session():
                         log(f"[INIT] {reason}, falling back to notifications")
@@ -283,35 +332,30 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
                     else:
                         log("[WARN] No layer-shell overlay and no desktop notifications; recording has no status indicator")
 
-                if MicOSDRunner.is_available() and MicOSDRunner.layer_shell_active():
+                # Without layer-shell, e.g. GNOME Wayland, an overlay steals the paste's focus.
+                assessment = assess_overlay()
+                if assessment.backend is not None:
                     # Feed the OSD meter from the capture stream (issue #205).
                     # get_viz_frame's default num_buckets must match the
                     # waveform visualization's num_bars (32).
                     runner = MicOSDRunner(
                         level_source=self.audio_capture.get_viz_frame,
                         style=self.config.get_setting('mic_osd_style', 'waveform'),
+                        assessment=assessment,
                     )
                     if runner._ensure_daemon():  # Start daemon now
                         self._mic_osd_runner = runner
-                        log("[INIT] Mic-OSD daemon started")
+                        log("[INIT] Mic-OSD daemon started" if assessment.backend == 'gtk4'
+                            else "[INIT] Mic-OSD daemon started on X11")
                     else:
                         log("[WARN] Failed to start mic-osd daemon")
                         _use_notification_status("mic-osd daemon failed to start")
                 else:
-                    # No layer-shell (e.g. GNOME/Mutter): the overlay would steal
-                    # keyboard focus and swallow the paste keystroke. Show recording
-                    # status via desktop notifications instead.
-                    _use_notification_status("layer-shell not supported")
+                    _use_notification_status(assessment.reason)
             except Exception as e:
                 log(f"[WARN] Failed to initialize recording status indicator: {e}")
                 import traceback
                 traceback.print_exc()
-
-        if hasattr(self.whisper_manager, 'set_realtime_partial_callback'):
-            self.whisper_manager.set_realtime_partial_callback(self._set_mic_osd_preview_text)
-
-        # Set up global shortcuts (needed for headless operation)
-        self._setup_global_shortcuts()
 
     def _get_float_setting(self, key, default=0.0):
         """Coerce a config value to float; falls back to `default` if missing, invalid, or non-finite (NaN/Infinity)."""
@@ -348,33 +392,49 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
             log("[ERROR] Audio capture not available!")
             return False
 
-        # Start global shortcuts (unless using Hyprland compositor bindings)
-        use_hypr_bindings = self.config.get_setting("use_hypr_bindings", False)
+        # Start global shortcuts (unless an external binding drives recording)
+        external_bindings = self.config.get_setting("external_bindings", False)
         if self.global_shortcuts:
             if not self.global_shortcuts.start():
                 log("[ERROR] Failed to start global shortcuts!")
                 log("[ERROR] Check permissions: you may need to be in 'input' group")
                 return False
-        elif not use_hypr_bindings:
+        elif not external_bindings:
             log("[ERROR] Global shortcuts not initialized!")
             return False
 
         self._recording_control_server.start()
 
+        self._report_missing_dependencies()
+        self._report_cpu_only_build()
+
         # Initialize whisper backend. Slow backends (e.g. cohere-transcribe loading a
         # 4 GB model onto the GPU) run in a background thread so shortcuts and the FIFO
         # listener are active immediately. Recording is blocked until ready.
-        if self.whisper_manager.configured_backend_loads_in_background():
+        if self._defer_model_load():
+            pass
+        elif self.whisper_manager.configured_backend_loads_in_background():
             log(f"\n[INIT] Loading model in background (shortcuts active, recording will unblock when ready)...")
             self._start_backend_init_background()
         else:
-            if not self.whisper_manager.initialize():
+            # Flag the load so the tray and model commands treat it as in progress
+            self._model_initializing = True
+            try:
+                ok = self.whisper_manager.initialize()
+            finally:
+                self._model_initializing = False
+            if not ok:
                 # Stay alive with recording blocked; the record gate retries init
                 log("[ERROR] Failed to initialize backend - will retry on next record attempt")
-                self._backend_init_failed = True
+                self._set_backend_init_failed(True)
+                self._report_backend_load_failed()
+            elif self._notify_when_ready:
+                # A record attempt was refused during the load
+                self._notify_when_ready = False
+                self._announce_backend_ready(True)
 
-        if use_hypr_bindings:
-            log("\n[READY] hyprwhspr ready - using Hyprland compositor bindings")
+        if external_bindings:
+            log("\n[READY] hyprwhspr ready - using external bindings")
         else:
             log("\n[READY] hyprwhspr ready - press shortcut to start dictation")
 
@@ -388,6 +448,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
                 # Recording control now handled by FIFO listener thread (immediate)
                 # Check for recovery requests from tray script (non-blocking)
                 self._attempt_recovery_if_needed()
+                self._unload_model_if_idle()
                 time.sleep(1)
         except KeyboardInterrupt:
             log("\n[SHUTDOWN] Shutting down hyprwhspr...")
@@ -428,6 +489,9 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
         try:
             cleanup_step("stop recording control server", self._recording_control_server.stop)
 
+            # Remove the tray icon
+            cleanup_step("stop tray icon", lambda: call_optional('tray_icon', 'stop'))
+
             # Stop background recovery thread
             cleanup_step("stop background recovery", lambda: stop_thread(
                 '_background_recovery_stop', '_background_recovery_thread',
@@ -456,6 +520,7 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
 
             # Stop cancel shortcut
             cleanup_step("stop cancel shortcut", lambda: call_optional('_cancel_shortcuts', 'stop'))
+            cleanup_step("unbind Hyprland cancel key", lambda: call_optional('_hyprland_cancel_key', 'close'))
 
             # Prevent a long-form autosave callback from racing shutdown.
             cleanup_step("stop long-form timer", self._longform.stop_auto_save_timer)
@@ -499,121 +564,44 @@ class hyprwhsprApp(RecordingMixin, ShortcutsMixin, SilenceMixin, FeedbackMixin, 
 
 
 def _acquire_lock_file():
-    """
-    Acquire a lock file to prevent multiple instances from running.
-    Returns (success: bool, message: str or None)
-    """
-    global _lock_file, _lock_file_path
-    
-    # Check if we're running under systemd
-    # If we are, systemd already manages single instances - skip the lock file
-    running_under_systemd = False
+    """Hold an flock on LOCK_FILE until exit. Returns (acquired, detail)."""
+    global _lock_file
     try:
-        ppid = os.getppid()
-        try:
-            with open(f'/proc/{ppid}/comm', 'r', encoding='utf-8') as f:
-                parent_comm = f.read().strip()
-                if 'systemd' in parent_comm:
-                    running_under_systemd = True
-        except (FileNotFoundError, IOError):
-            pass
-        
-        if os.environ.get('INVOCATION_ID') or os.environ.get('JOURNAL_STREAM'):
-            running_under_systemd = True
-    except Exception:
-        pass
-    
-    if running_under_systemd:
-        # Trust systemd to manage single instances
-        return True, None
-    
-    # Set up lock file path
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _lock_file_path = LOCK_FILE
-    
-    try:
-        # Try to open/create the lock file
-        _lock_file = open(_lock_file_path, 'w')
-        
-        # Try to acquire an exclusive non-blocking lock
-        try:
-            fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            
-            # Lock acquired successfully - write our PID
-            _lock_file.write(str(os.getpid()))
-            _lock_file.flush()
-            
-            # Register cleanup handler
-            atexit.register(_release_lock_file)
-            
-            return True, None
-            
-        except (IOError, OSError):
-            # Lock is held by another process
-            _lock_file.close()
-            _lock_file = None
-            
-            # Check if the PID in the lock file is still valid
-            try:
-                with open(_lock_file_path, 'r') as f:
-                    lock_pid_str = f.read().strip()
-                    if lock_pid_str:
-                        try:
-                            lock_pid = int(lock_pid_str)
-                            # Check if process is still running
-                            os.kill(lock_pid, 0)
-                            # Process exists - another instance is running
-                            return False, f"lock file (PID: {lock_pid})"
-                        except (ValueError, ProcessLookupError, PermissionError):
-                            # Stale lock file - remove it and try again
-                            try:
-                                _lock_file_path.unlink()
-                                # Retry acquiring lock
-                                _lock_file = open(_lock_file_path, 'w')
-                                fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                _lock_file.write(str(os.getpid()))
-                                _lock_file.flush()
-                                atexit.register(_release_lock_file)
-                                return True, None
-                            except (IOError, OSError):
-                                # Still can't acquire - another process got it
-                                if _lock_file:
-                                    _lock_file.close()
-                                    _lock_file = None
-                                return False, "lock file (another instance starting)"
-            except (FileNotFoundError, IOError):
-                # Can't read lock file - assume another instance is running
-                return False, "lock file"
-                
-    except (IOError, OSError, PermissionError) as e:
-        # Can't create or access lock file
-        if _lock_file:
-            _lock_file.close()
-            _lock_file = None
+        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(LOCK_FILE, 'a+')
+    except OSError as e:
         return False, f"lock file (error: {e})"
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.seek(0)
+        holder = lock.read().strip()
+        lock.close()
+        return False, f"lock file (PID: {holder})" if holder else "lock file"
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
+    _lock_file = lock
+    atexit.register(_release_lock_file)
+    return True, None
 
 
 def _release_lock_file():
-    """Release the lock file"""
-    global _lock_file, _lock_file_path
-    
+    """Release the lock; the file stays so the flock never splits across inodes."""
+    global _lock_file
     if _lock_file:
         try:
-            fcntl.flock(_lock_file.fileno(), fcntl.LOCK_UN)
             _lock_file.close()
         except Exception:
             pass
         _lock_file = None
-    
-    if _lock_file_path and _lock_file_path.exists():
-        try:
-            _lock_file_path.unlink()
-        except Exception:
-            pass
 
 
 def _is_hyprwhspr_running():
     """Check if hyprwhspr is already running"""
+    # Isolated dev instances; the lock file still guards their own runtime dir.
+    if os.environ.get('HYPRWHSPR_ALLOW_SECOND_INSTANCE') == '1':
+        return False, None
     try:
         from instance_detection import is_hyprwhspr_running
         return is_hyprwhspr_running()
@@ -622,37 +610,33 @@ def _is_hyprwhspr_running():
         return False, None
 
 
+def _exit_already_running(how):
+    log("[ERROR] hyprwhspr is already running!")
+    if how:
+        log(f"[ERROR] Detected via: {how}")
+    log("\n[INFO] To check the status of the running instance:")
+    log("  • Run: hyprwhspr status")
+    log("\n[INFO] To stop the running instance:")
+    log("  • If running via systemd: systemctl --user stop hyprwhspr")
+    log("  • If running manually: kill the process or press Ctrl+C in its terminal")
+    log("\n[INFO] For more information, run: hyprwhspr --help")
+    sys.exit(1)
+
+
 def main():
     """Main entry point"""
     # First, try to acquire lock file (primary detection method)
     lock_acquired, lock_message = _acquire_lock_file()
     if not lock_acquired:
-        log("[ERROR] hyprwhspr is already running!")
-        if lock_message:
-            log(f"[ERROR] Detected via: {lock_message}")
-        log("\n[INFO] To check the status of the running instance:")
-        log("  • Run: hyprwhspr status")
-        log("\n[INFO] To stop the running instance:")
-        log("  • If running via systemd: systemctl --user stop hyprwhspr")
-        log("  • If running manually: kill the process or press Ctrl+C in its terminal")
-        log("\n[INFO] For more information, run: hyprwhspr --help")
-        sys.exit(1)
-    
+        _exit_already_running(lock_message)
+
     # Fallback: also check via process detection
     is_running, how = _is_hyprwhspr_running()
     if is_running:
         # Release lock since we detected another instance
         _release_lock_file()
-        log("[ERROR] hyprwhspr is already running!")
-        log(f"[ERROR] Detected via: {how}")
-        log("\n[INFO] To check the status of the running instance:")
-        log("  • Run: hyprwhspr status")
-        log("\n[INFO] To stop the running instance:")
-        log("  • If running via systemd: systemctl --user stop hyprwhspr")
-        log("  • If running manually: kill the process or press Ctrl+C in its terminal")
-        log("\n[INFO] For more information, run: hyprwhspr --help")
-        sys.exit(1)
-    
+        _exit_already_running(how)
+
     try:
         app = hyprwhsprApp()
         app.run()
